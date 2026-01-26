@@ -1,0 +1,395 @@
+from keras import layers, Model, Input
+from keras.optimizers import RMSprop, Adam
+import numpy as np
+import matplotlib.pyplot as plt
+import math
+import tensorflow as tf
+import torch
+import videoRD
+import heapq
+
+
+numUE = 6
+numRB = 4
+B=180000;
+Power = 38;
+timeRB = 0.001;
+Tc = 10;
+output_shape = numUE
+
+class MADQN_SCMA:
+    def __init__(self, n_features, n_actions, n_agents):
+        self.n_features = n_features
+        self.n_actions = n_actions
+        self.n_agents = n_agents
+        # 算法超参数设置
+        self.lr = 0.01
+        self.gamma = 0.9
+        self.replace_target_iter = 300
+        self.memory_size = 8000
+        self.batch_size = 256
+        self.epsilon_max = 0.99
+        self.epsilon_increment = 0.001  # 不断减小随机选择的概率
+        self.epsilon = 0 if self.epsilon_increment is not None else self.epsilon_max
+
+        self.learn_step_counter = 0
+        # 记忆[s,a,r,s_]：根据提议s长度为2，a长度为1，r长度为1，故总长度为2*2+1+1
+        self.memory = np.zeros((self.memory_size, n_features*2+2*numUE))
+
+        # 初始化两个网络模型
+        self.model_eval = self.create_eval(n_actions, n_features)
+        self.model_target = self.create_target(n_actions, n_features)
+        self.model_eval.compile(optimizer=RMSprop(learning_rate=self.lr), loss='mse')
+        # self.model_eval.compile(optimizer=adam(lr=self.lr), loss='mae')
+        # 记录mse(TD_error)
+        self.cost_his = []
+        self.isPre = False
+        self.Arate =  [0] *numUE
+        self.bitrate_init = [0.0001] *numUE
+        self.out_shape = numRB
+
+    def create_eval(self, n_actions, n_features):
+        # print((n_features,))
+
+        # input_tensor = Input(shape=(n_features,))
+        # x = layers.Dense(512, activation='relu')(input_tensor)
+        # x = layers.Dense(512, activation='relu')(x)
+
+        input_tensor = Input(shape=(n_features,))
+        x = layers.Dense(1024, activation='relu')(input_tensor)
+        x = layers.Dropout(0.5)(x)
+        x = layers.Dense(512, activation='relu')(x)
+        x = layers.Dropout(0.5)(x)
+        x = layers.Dense(256, activation='relu')(x)
+
+        output_tensor = layers.Dense(output_shape, activation='linear', name='predictions')(x)
+
+        model = Model(input_tensor, output_tensor)
+        model.summary()
+        return model
+
+    def create_target(self, n_actions, n_features):
+        # input_tensor = Input(shape=(n_features,))
+        # x = layers.Dense(512, activation='relu', trainable=False)(input_tensor)
+        # x = layers.Dense(512, activation='relu', trainable=False)(x)
+
+        input_tensor = Input(shape=(n_features,))
+        x = layers.Dense(1024, activation='relu')(input_tensor)
+        x = layers.Dropout(0.5)(x)
+        x = layers.Dense(512, activation='relu')(x)
+        x = layers.Dropout(0.5)(x)
+        x = layers.Dense(256, activation='relu')(x)
+
+        output_tensor = layers.Dense(output_shape, activation='linear', name='predictions')(x)
+
+        model = Model(input_tensor, output_tensor)
+        model.summary()
+        return model
+
+    def model_clear(self):
+        for layer in self.model_eval.layers:
+            if hasattr(layer, 'kernel_initializer'):
+                layer.kernel.assign(layer.kernel_initializer(layer.kernel.shape))
+            if hasattr(layer, 'bias_initializer'):
+                layer.bias.assign(layer.bias_initializer(layer.bias.shape))
+
+        for layer in self.model_target.layers:
+            if hasattr(layer, 'kernel_initializer'):
+                layer.kernel.assign(layer.kernel_initializer(layer.kernel.shape))
+            if hasattr(layer, 'bias_initializer'):
+                layer.bias.assign(layer.bias_initializer(layer.bias.shape))
+
+    # def store_transition(self, s, a, r, s_):
+    #     # 存储第一条初始化
+    #     if not hasattr(self, 'memory_counter'):
+    #         self.memory_counter = 0
+    #
+    #     transition = np.hstack((s, [a, r], s_))  # 水平叠加,例如:np.hstack(([1,2],[3,4],[5,6])) => array(1 2 3 4 5 6)
+    #     index = self.memory_counter % self.memory_size  # 后续经历覆盖老经历
+    #     self.memory[index, :] = transition
+    #     self.memory_counter += 1
+
+    def store_transition(self, l,b, a, r, l_,b_):
+        # 存储第一条初始化
+        if not hasattr(self, 'memory_counter'):
+            self.memory_counter = 0
+
+        transition = np.hstack((l,b, a, r, l_,b_))  # 水平叠加,例如:np.hstack(([1,2],[3,4],[5,6])) => array(1 2 3 4 5 6)
+        index = self.memory_counter % self.memory_size  # 后续经历覆盖老经历
+        self.memory[index, :] = transition
+        self.memory_counter += 1
+
+
+    # def choose_action(self, observation):
+    #     observation = observation[np.newaxis, :]
+    #     if np.random.uniform() < self.epsilon:
+    #         action_value = self.model_eval.predict(observation)
+    #         action = np.argmax(action_value)  # 0，1，2，3表示动作
+    #     else:
+    #         action = np.random.randint(0, self.n_actions)
+    #     return action
+
+    def choose_action(self, In_bitRate,bitrate):
+        observation = np.hstack((In_bitRate,bitrate))
+
+
+        # 使用numpy.transpose()函数进行转置
+        # observation_T = observation.T
+        # observation_torch = tf.convert_to_tensor(observation, dtype=tf.float32)
+        observation_torch = torch.from_numpy(observation)
+        # observation_torch_T = observation_torch.view(1,40)
+        observation_torch_T = observation_torch.view(1, 2*numUE)
+        print(observation_torch)
+        print(self.model_eval.input)
+        if np.random.uniform() < self.epsilon:
+            action_value = self.model_eval.predict(observation_torch_T)
+            action = np.argmax(action_value)  # 0，1，2，3表示动作
+        else:
+            action = np.random.randint(0, self.n_actions)
+
+        return action
+
+
+
+    def choose_action_scma(self, In_bitRate,bitrate):
+        observation = np.hstack((In_bitRate,bitrate))
+
+
+        # 使用numpy.transpose()函数进行转置
+        # observation_T = observation.T
+        # observation_torch = tf.convert_to_tensor(observation, dtype=tf.float32)
+        observation_torch = torch.from_numpy(observation)
+        # observation_torch_T = observation_torch.view(1,40)
+        observation_torch_T = observation_torch.view(1, 2*numUE)
+
+        if np.random.uniform() < self.epsilon:
+            action_value = self.model_eval.predict(observation_torch_T)
+        else:
+            X = np.random.uniform(0, max(In_bitRate), size=2*numUE)
+            observation_torch_X = torch.from_numpy(X)
+            observation_torch_XT = observation_torch_X.view(1, 2*numUE)
+            action_value = self.model_eval.predict(observation_torch_XT)
+
+        return action_value.flatten().tolist()
+
+
+    def _replace_target_params(self):
+        for eval_layer, target_layer in zip(self.model_eval.layers, self.model_target.layers):
+            target_layer.set_weights(eval_layer.get_weights())
+
+    def greedy_cal(self, actions_scma, i, j):
+
+        m, n = len(actions_scma), len(actions_scma[0])
+        selected_matrix = [[0] * n for _ in range(m)]
+        column_counts = [0] * n  # 记录每列已经选择的次数
+        total_selected = [0] * m  # 记录每行已经选择的次数
+
+
+
+        # 将所有元素放入最大堆（值为负数，因为 Python 的 heapq 是最小堆）
+        max_heap = []
+        for row in range(m):
+            for col in range(n):
+                # print(actions_scma[row][col].shape)
+                # print(actions_scma[row][col])
+                heapq.heappush(max_heap, (-actions_scma[row][col], row, col))
+                # print(max_heap)
+        # 从堆中依次选择最大值
+        while max_heap:
+            value, row, col = heapq.heappop(max_heap)
+            value = -value  # 恢复原始值
+
+            # 检查是否满足列约束和行约束
+            if column_counts[col] < j and total_selected[row] < i:
+                selected_matrix[row][col] = value
+                column_counts[col] += 1
+                total_selected[row] += 1
+
+        return selected_matrix
+
+
+
+
+    # def cal_reward(self, action, In_bitrate, bitrate,para):
+    #
+    #     reward = [0] * numUE
+    #     bitrate_new = [0] * numUE
+    #     reward_1 = [0] * numUE
+    #     for i in range(numUE):
+    #
+    #         if i == action:
+    #             bitrate_new[i] = bitrate[i] + In_bitrate[i] / Tc;
+    #         else:
+    #             bitrate_new[i] = bitrate[i]
+    #
+    #         reward_1[i] = bitrate_new[i]-bitrate[i]
+    #
+    #     # reward_1 = In_bitrate
+    #     reward_fair_x = sum(bitrate)**2 / (len(bitrate)*sum([x**2 for x in bitrate]))
+    #     reward_fair_y = sum(bitrate_new) ** 2 / (len(bitrate_new) * sum([x ** 2 for x in bitrate_new]))
+    #
+    #     reward_2 = [(reward_fair_y - reward_fair_x) for x in reward_1]
+    #     reward = [x + para*y for x, y in zip(reward_1, reward_2)]
+    #     # reward = bitrate
+    #     return reward
+
+    def cal_reward(self, action, In_bitrate, bitrate, para):
+
+        reward = [0] * numUE
+        bitrate_new = [0] * numUE
+        reward_1 = [0] * numUE
+        for i in range(numUE):
+
+            if i == action:
+                bitrate_new[i] = bitrate[i] + In_bitrate[i] / Tc;
+            else:
+                bitrate_new[i] = bitrate[i]
+                # bitrate_new[i] = bitrate[i]
+
+            reward_1[i] = bitrate_new[i] - bitrate[i]
+
+        # reward_1 = In_bitrate
+        reward_fair_x = sum(bitrate) ** 2 / (len(bitrate) * sum([x ** 2 for x in bitrate]))
+        reward_fair_y = sum(bitrate_new) ** 2 / (len(bitrate_new) * sum([x ** 2 for x in bitrate_new]))
+
+        reward_2 = [(reward_fair_y - reward_fair_x) for x in reward_1]
+
+        for i in range(numUE):
+            if i == action:
+                reward_2[i] = reward_fair_y - reward_fair_x;
+            else:
+                reward_2[i] = 0;
+                # bitrate_new[i] = bitrate[i]
+
+        reward = [ x + para *y for x, y in zip(reward_1, reward_2)]
+        # reward = bitrate
+        return reward
+
+    # def cal_reward_tensor(self, q_bitrate, q_value,para):
+    #     n_features = numUE
+    #     reward = np.zeros((self.batch_size,numUE))
+    #     action = [0]*self.batch_size
+    #     In_biterate = q_bitrate[:, :n_features]
+    #
+    #     bitrate = q_bitrate[:, n_features:n_features*2]
+    #
+    #     for m in range(self.batch_size):
+    #         action[m] = np.argmax(q_value[m])  # 0，1，2，3表示动作
+    #         reward[m] = self.cal_reward(action[m], In_biterate[m], bitrate[m],para)
+    #
+    #     return reward
+
+    # def learn(self,para):
+    #     if self.memory_counter > self.memory_size:
+    #         sample_index = np.random.choice(self.memory_size, size=self.batch_size)
+    #     else:
+    #         sample_index = np.random.choice(self.memory_counter, size=self.batch_size)
+    #     eval_act_index = [0]*self.batch_size
+    #     batch_memory = self.memory[sample_index, :]
+    #     # shuffle
+    #     q_next = batch_memory[:, -self.n_features:]
+    #     q_next_value = self.cal_reward_tensor(q_next, self.model_target.predict(q_next),para)
+    #
+    #     q_eval = batch_memory[:, :self.n_features]
+    #     q_eval_value = self.cal_reward_tensor(q_eval, self.model_eval.predict(q_eval),para)
+    #
+    #     q_target_value = q_eval_value.copy()  # array不需要deepcopy
+    #
+    #     batch_index = np.arange(self.batch_size, dtype=np.int32)
+    #     eval_act = batch_memory[:, self.n_features:self.n_features+numUE].astype(int)
+    #
+    #     # eval_act_index[batch_index] = np.argmax(eval_act[:batch_index])
+    #     for m in range(self.batch_size):
+    #         eval_act_index[m] = np.argmax(eval_act[m])
+    #
+    #     reward = batch_memory[:, self.n_features+numUE:self.n_features + 2*numUE]
+    #     # 为了方便矩阵相减，q_target - q_eval， 它们的最大q值要放在同一个矩阵位置
+    #     for m in range(self.batch_size):
+    #         max_value = np.max(q_next_value[m])
+    #         q_target_value[m] =reward[m] +  self.gamma * max_value
+    #
+    #     # q_target_value =reward +  self.gamma * np.max(q_next_value, axis=1)
+    #
+    #     if self.learn_step_counter % self.replace_target_iter == 0:
+    #         # 每隔若干步学习一次
+    #         self._replace_target_params()
+    #
+    #     cost = self.model_eval.train_on_batch(batch_memory[:, :self.n_features], q_target_value)
+    #     self.cost_his.append(cost)
+    #
+    #     self.epsilon = self.epsilon + self.epsilon_increment if self.epsilon < self.epsilon_max else self.epsilon_max
+    #     self.learn_step_counter += 1
+
+
+    def learn(self,para):
+        if self.memory_counter > self.memory_size:
+            sample_index = np.random.choice(self.memory_size, size=self.batch_size)
+        else:
+            sample_index = np.random.choice(self.memory_counter, size=self.batch_size)
+        eval_act_index = [0]*self.batch_size
+        batch_memory = self.memory[sample_index, :]
+        # shuffle
+        q_next = batch_memory[:, -self.n_features:]
+        # q_next_value = self.cal_reward_tensor(q_next, self.model_target.predict(q_next),para)
+        q_next_value = self.model_target.predict(q_next)
+
+        q_eval = batch_memory[:, :self.n_features]
+        # q_eval_value = self.cal_reward_tensor(q_eval, self.model_eval.predict(q_eval),para)
+        q_eval_value = self.model_eval.predict(q_eval)
+
+        q_target_value = q_eval_value.copy()  # array不需要deepcopy
+
+        batch_index = np.arange(self.batch_size, dtype=np.int32)
+        eval_act = batch_memory[:, self.n_features:self.n_features+numUE].astype(int)
+
+        # eval_act_index[batch_index] = np.argmax(eval_act[:batch_index])
+        for m in range(self.batch_size):
+            eval_act_index[m] = np.argmax(eval_act[m])
+
+        reward = batch_memory[:, self.n_features+numUE:self.n_features + 2*numUE]
+        # 为了方便矩阵相减，q_target - q_eval， 它们的最大q值要放在同一个矩阵位置
+        for m in range(self.batch_size):
+            max_value = np.max(q_next_value[m])
+            q_target_value[m] =reward[m] +  self.gamma * max_value
+
+        # q_target_value =reward +  self.gamma * np.max(q_next_value, axis=1)
+
+        if self.learn_step_counter % self.replace_target_iter == 0:
+            # 每隔若干步学习一次
+            self._replace_target_params()
+
+        cost = self.model_eval.train_on_batch(batch_memory[:, :self.n_features], q_target_value)
+        self.cost_his.append(cost)
+
+        self.epsilon = self.epsilon + self.epsilon_increment if self.epsilon < self.epsilon_max else self.epsilon_max
+        self.learn_step_counter += 1
+
+
+    def step(self, action, In_bitrate, bitrate, para):
+
+        #     reward = [0] * numUE
+        #     bitrate_new = [0] * numUE
+
+        bitrate_new = bitrate.copy()
+
+        reward = self.cal_reward(action, In_bitrate, bitrate_new, para)
+
+        return reward, bitrate
+
+    def step_test(self, action, In_bitrate, bitrate,para):
+
+        bitrate_new = bitrate.copy()
+
+        reward = self.cal_reward(action, In_bitrate, bitrate_new, para)
+
+        return reward, bitrate
+
+
+    def plot_cost(self):
+
+        # plt.plot(np.arange(len(self.cost_his)), self.cost_his)
+        cost_that = self.cost_his[100:]
+        plt.plot(np.arange(len(cost_that)), cost_that)
+        plt.ylabel('mse')
+        plt.xlabel('training steps')
+        plt.show()
