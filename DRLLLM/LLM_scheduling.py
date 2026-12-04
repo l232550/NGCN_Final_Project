@@ -5,17 +5,31 @@ import requests
 from datetime import datetime
 import time
 import re
-import numexpr
 from ast import literal_eval
 import matplotlib.pyplot as plt  # 新增导入
 
 Tc = 10
 max_retries = 5
 retry_delay = 5
+ollama_timeout = 90
+ollama_max_tokens = 160
+
+
+class InvalidAllocationError(ValueError):
+    pass
 
 
 class WirelessResourceScheduler:
-    def __init__(self, para=1.0, num_users=18, num_channels=8, max_user_channels=2, max_channel_users=3):
+    def __init__(
+        self,
+        para=1.0,
+        num_users=18,
+        num_channels=8,
+        max_user_channels=2,
+        max_channel_users=3,
+        provider='deepseek',
+        model=None,
+    ):
         """无线资源调度器
 
         Args:
@@ -25,18 +39,25 @@ class WirelessResourceScheduler:
             max_user_channels (int): 单用户最大信道数 (默认: 4)
             max_channel_users (int): 单信道最大用户数 (默认: 2)
         """
+        if provider not in ('deepseek', 'ollama'):
+            raise ValueError(f"Unsupported LLM provider: {provider}")
+
         self.config = {
             'num_users': num_users,
             'num_channels': num_channels,
             'para': para,
             'max_user_channels': max_user_channels,
             'max_channel_users': max_channel_users,
-            'api_key': 'XXXX',
-            # 'api_key': 'XXXX',
+            'api_key': os.environ.get('DEEPSEEK_API_KEY', ''),
+            'provider': provider,
+            'model': model or (
+                'qwen3:4b' if provider == 'ollama' else 'deepseek-reasoner'
+            ),
             'data_dir': 'training_data',
             'request_interval': 1.0
         }
         self.response_times = []  # 新增：存储每轮响应时间
+        self.last_request_attempts = 0
         self._reset_statistics()
 
     def _reset_statistics(self):
@@ -53,10 +74,10 @@ class WirelessResourceScheduler:
             'response_times': []  # 新增：在statistics中也存储一份
         }
 
-    def initialize_system(self):
+    def initialize_system(self, seed=42):
         """初始化系统环境"""
         os.makedirs(self.config['data_dir'], exist_ok=True)
-        np.random.seed(42)
+        np.random.seed(seed)
         print(f"系统初始化完成 | 用户: {self.config['num_users']} | 信道: {self.config['num_channels']}")
         print(
             f"公平性权重(para): {self.config['para']} | 用户最大信道: {self.config['max_user_channels']} | 信道最大用户: {self.config['max_channel_users']}")
@@ -89,30 +110,40 @@ class WirelessResourceScheduler:
 
     def build_llm_prompt(self, channel_params, bitrate, gains):
         """构建LLM提示词"""
-        constraints = [
-            f"** 约束条件（必须严格满足）：特别是约束2 和3  **"
-            f"1.矩阵维度channel_allocation：{self.config['num_channels']}行(信道)×{self.config['num_users']} 列(用户)"
-            f"2. 每列总和不能大于 {self.config['max_user_channels']}（每个用户最多分配 {self.config['max_user_channels']}个信道）",
-            f"3. 每行总和必须小于等于{self.config['max_channel_users']}（每个信道最多分配给{self.config['max_channel_users']}个用户(共享容量)）",
-            f"4. 矩阵元素只能是0或1",
-            f"5. 每个用户分配增益 = {gains}(每当用户i被分配1个信道后，获得的分配增益值gains[i])",
+        return f"""请为 {self.config['num_users']} 个用户分配 {self.config['num_channels']} 个信道，尽可能最大化分配增益。
 
-        ]
+输出矩阵 channel_allocation 的行代表信道，列代表用户。矩阵必须恰好有 {self.config['num_channels']} 行、每行恰好有 {self.config['num_users']} 列。
 
-        return f"""作为无线资源调度专家，请为 {self.config['num_users']} 个用户分配信道，共计有{self.config['num_channels']} 个信道。形成信道分配结果channel_allocation: 二维矩阵(信道×用户),使得所有用户获得的分配增益总和gain尽可能大, channel_allocation(i,j) = 1表示信道i分配给用户j, 否则未分配。channel_allocation矩阵中每行最多有4个1，每列最多有2个1, 请直接形成分配结果 ，不要包含任何思考,推理过程和中间步骤 
+必须同时满足以下限制：
+- 每一列代表一个用户；每列中1的数量最多为 {self.config['max_user_channels']}。任何用户都不能获得 {self.config['max_user_channels'] + 1} 个或更多信道。
+- 每一行代表一个信道；每行中1的数量最多为 {self.config['max_channel_users']}。
+- 每个矩阵元素必须是整数0或1。
 
-    分配规则:
-    {chr(10).join(constraints)}
+各列对应用户0到用户{self.config['num_users'] - 1}，每个用户的分配增益依次为：{gains}。将用户i分配到一个信道时，该用户的增益计入总增益。
 
-    【输出要求】：
-    1. 只输出JSON格式：{{
-        "channel_allocation": [[1,0],[0,1]],
+输出之前，请分别检查全部 {self.config['num_users']} 列的总和都不超过 {self.config['max_user_channels']}，并检查全部 {self.config['num_channels']} 行的总和都不超过 {self.config['max_channel_users']}。
 
-    }}
-    2. 输出前必须验证：每列总和={self.config['max_user_channels']}，每行总和≤{self.config['max_channel_users']}
-    3. 不要任何解释、推理、额外文字
+只输出符合接口所要求的JSON对象，不要输出解释或推理。"""
 
-    """
+    def build_allocation_schema(self):
+        return {
+            "type": "object",
+            "properties": {
+                "channel_allocation": {
+                    "type": "array",
+                    "minItems": self.config["num_channels"],
+                    "maxItems": self.config["num_channels"],
+                    "items": {
+                        "type": "array",
+                        "minItems": self.config["num_users"],
+                        "maxItems": self.config["num_users"],
+                        "items": {"type": "integer", "enum": [0, 1]},
+                    },
+                }
+            },
+            "required": ["channel_allocation"],
+            "additionalProperties": False,
+        }
 
 
 
@@ -174,48 +205,69 @@ class WirelessResourceScheduler:
         return re.sub(r'([\d.*+\-\s]+[*+\-\s][\d.*+\-\s]+)', replace_math, data_str)
 
     def call_llm_api(self, prompt):
-        start_time = time.time()  # 记录API调用开始时间
+        provider = self.config['provider']
+        if provider == 'deepseek' and not self.config['api_key']:
+            raise RuntimeError(
+                "Set the DEEPSEEK_API_KEY environment variable before making API calls"
+            )
 
-        for attempt in range(max_retries):
+        if provider == 'ollama':
+            url = "http://127.0.0.1:11434/api/chat"
+            headers = {"Content-Type": "application/json"}
+            request_body = {
+                "model": self.config['model'],
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "format": self.build_allocation_schema(),
+                "think": False,
+                "options": {
+                    "temperature": 0,
+                    "num_predict": ollama_max_tokens,
+                },
+            }
+        else:
+            url = "https://api.deepseek.com/v1/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {self.config['api_key']}",
+                "Content-Type": "application/json"
+            }
+            request_body = {
+                "model": self.config['model'],
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "temperature": 0,
+                "max_tokens": 3000,
+                "enable_thinking": True,
+            }
+
+        request_attempts = 5 if provider == 'ollama' else max_retries
+        request_timeout = ollama_timeout if provider == 'ollama' else 300
+        start_time = time.time()  # 记录API调用开始时间
+        invalid_attempts = []
+
+        for attempt in range(request_attempts):
             try:
-                print(f"请求内容: {repr(prompt)}")  # repr显示转义字符
+                self.last_request_attempts = attempt + 1
+                print(
+                    f"LLM request: {provider}/{self.config['model']} "
+                    f"(attempt {attempt + 1}/{request_attempts})",
+                    flush=True,
+                )
                 response = requests.post(
-                    # "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-                    "https://api.deepseek.com/v1/chat/completions",
-                    # "http://localhost:11434/api/generate",
-                    headers={
-                        "Authorization": f"Bearer {self.config['api_key']}",
-                        "Content-Type": "application/json"
-                    },
-                    json={
-                        # "model": "deepseek-v3.2",
-                        "model": "deepseek-reasoner",
-                        # "model": "deepseek-r1:14b",
-                        "messages": [{"role": "user", "content": prompt}],
-                        "stream": False,
-                        "temperature": 0,
-                        "max_tokens": 3000,
-                        "enable_thinking": True,
-                    },
-                    timeout=300
+                    url,
+                    headers=headers,
+                    json=request_body,
+                    timeout=request_timeout
                 )
 
-                print(f"HTTP状态码: {response.status_code}")
-
-                # 2. 检查响应头
-                print(f"响应头: {response.headers}")
-
-                # 3. 检查原始响应文本
-                raw_text = response.text
-                print(f"原始响应长度: {len(raw_text)}")
-                print(f"原始响应内容: {repr(raw_text)}")  # repr显示转义字符
+                print(f"LLM HTTP status: {response.status_code}", flush=True)
 
                 # 1. 首先检查是否为空响应
                 if not response.text or not response.text.strip():
-                    print(f"❌ 空响应 (尝试 {attempt + 1}/{max_retries})")
+                    print(f"❌ 空响应 (尝试 {attempt + 1}/{request_attempts})")
                     print(f"状态码: {response.status_code}, 响应长度: {len(response.text)}")
 
-                    if attempt == max_retries - 1:
+                    if provider == 'ollama' or attempt == request_attempts - 1:
                         raise ValueError("API返回空响应，所有重试均失败")
 
                     time.sleep(retry_delay)
@@ -226,7 +278,7 @@ class WirelessResourceScheduler:
                 except requests.exceptions.HTTPError as http_err:
                     print(f"HTTP 错误发生: {http_err}")
                     print(f"尝试 {attempt + 1} 失败: {http_err}")
-                    if attempt == max_retries - 1:
+                    if provider == 'ollama' or attempt == request_attempts - 1:
                         raise  # 如果所有重试都失败，抛出异常
                     time.sleep(retry_delay)
                     continue
@@ -235,7 +287,7 @@ class WirelessResourceScheduler:
                     # 这里可以捕获其他类型的请求异常，如连接错误、超时等
                     print(f"请求异常: {req_err}")
                     print(f"尝试 {attempt + 1} 失败: {req_err}")
-                    if attempt == max_retries - 1:
+                    if provider == 'ollama' or attempt == request_attempts - 1:
                         raise  # 如果所有重试都失败，抛出异常
                     time.sleep(retry_delay)
                     continue
@@ -246,8 +298,8 @@ class WirelessResourceScheduler:
 
                     # 2. 再次验证响应内容不为空
                     if not response.text.strip():
-                        print(f"⚠️ 请求成功但响应内容为空 (尝试 {attempt + 1}/{max_retries})")
-                        if attempt == max_retries - 1:
+                        print(f"⚠️ 请求成功但响应内容为空 (尝试 {attempt + 1}/{request_attempts})")
+                        if provider == 'ollama' or attempt == request_attempts - 1:
                             raise ValueError("请求成功但响应内容为空")
                         time.sleep(retry_delay)
                         continue
@@ -256,44 +308,47 @@ class WirelessResourceScheduler:
                         # 3. 解析JSON前验证格式
                         response_data = response.json()
 
-                        # 4. 检查必要的字段是否存在
-                        if 'choices' not in response_data or not response_data['choices']:
-                            print(f"⚠️ 响应缺少choices字段 (尝试 {attempt + 1}/{max_retries})")
-                            print(f"响应数据: {response_data}")
-                            if attempt == max_retries - 1:
-                                raise ValueError("响应缺少choices字段")
-                            time.sleep(retry_delay)
-                            continue
+                        if provider == 'ollama':
+                            message = response_data.get('message')
+                            if not isinstance(message, dict) or 'content' not in message:
+                                print(f"⚠️ 响应缺少message/content字段 (尝试 {attempt + 1}/{request_attempts})")
+                                if provider == 'ollama' or attempt == request_attempts - 1:
+                                    raise ValueError("响应缺少message/content字段")
+                                time.sleep(retry_delay)
+                                continue
+                            content = message['content']
+                        else:
+                            if 'choices' not in response_data or not response_data['choices']:
+                                print(f"⚠️ 响应缺少choices字段 (尝试 {attempt + 1}/{request_attempts})")
+                                if provider == 'ollama' or attempt == request_attempts - 1:
+                                    raise ValueError("响应缺少choices字段")
+                                time.sleep(retry_delay)
+                                continue
 
-                        if 'message' not in response_data['choices'][0] or 'content' not in response_data['choices'][0][
-                            'message']:
-                            print(f"⚠️ 响应缺少message/content字段 (尝试 {attempt + 1}/{max_retries})")
-                            print(f"响应数据: {response_data}")
-                            if attempt == max_retries - 1:
-                                raise ValueError("响应缺少message/content字段")
-                            time.sleep(retry_delay)
-                            continue
-
-                        content = response_data['choices'][0]['message']['content']
+                            message = response_data['choices'][0].get('message')
+                            if not isinstance(message, dict) or 'content' not in message:
+                                print(f"⚠️ 响应缺少message/content字段 (尝试 {attempt + 1}/{request_attempts})")
+                                if provider == 'ollama' or attempt == request_attempts - 1:
+                                    raise ValueError("响应缺少message/content字段")
+                                time.sleep(retry_delay)
+                                continue
+                            content = message['content']
 
                         # 5. 检查content是否为空
                         if not content or not content.strip():
-                            print(f"⚠️ content字段为空 (尝试 {attempt + 1}/{max_retries})")
-                            if attempt == max_retries - 1:
+                            print(f"⚠️ content字段为空 (尝试 {attempt + 1}/{request_attempts})")
+                            if provider == 'ollama' or attempt == request_attempts - 1:
                                 raise ValueError("content字段为空")
                             time.sleep(retry_delay)
                             continue
-
-                        print("原始响应内容:")
-                        print(content)
 
                         # 预处理内容 - 计算所有数学表达式
                         content1 = self.evaluate_with_numexpr(content)
 
                         # 6. 检查预处理后的内容
                         if not content1 or not content1.strip():
-                            print(f"⚠️ 预处理后内容为空 (尝试 {attempt + 1}/{max_retries})")
-                            if attempt == max_retries - 1:
+                            print(f"⚠️ 预处理后内容为空 (尝试 {attempt + 1}/{request_attempts})")
+                            if provider == 'ollama' or attempt == request_attempts - 1:
                                 raise ValueError("预处理后内容为空")
                             time.sleep(retry_delay)
                             continue
@@ -304,23 +359,18 @@ class WirelessResourceScheduler:
 
                         # 7. 检查是否找到有效的JSON
                         if start_idx == -1 or end_idx == 0 or start_idx >= end_idx:
-                            print(f"⚠️ 未找到有效的JSON内容 (尝试 {attempt + 1}/{max_retries})")
-                            print(f"预处理内容: {content1}")
-                            if attempt == max_retries - 1:
+                            print(f"⚠️ 未找到有效的JSON内容 (尝试 {attempt + 1}/{request_attempts})")
+                            if provider == 'ollama' or attempt == request_attempts - 1:
                                 raise ValueError("未找到有效的JSON内容")
                             time.sleep(retry_delay)
                             continue
-
-                        print("原始响应内容1:")
-                        print(content1[start_idx:end_idx])
 
                         # 8. 验证JSON格式
                         try:
                             decision = json.loads(content1[start_idx:end_idx])
                         except json.JSONDecodeError as e:
-                            print(f"⚠️ JSON解析失败 (尝试 {attempt + 1}/{max_retries}): {e}")
-                            print(f"尝试解析的内容: {content1[start_idx:end_idx]}")
-                            if attempt == max_retries - 1:
+                            print(f"⚠️ JSON解析失败 (尝试 {attempt + 1}/{request_attempts}): {e}")
+                            if provider == 'ollama' or attempt == request_attempts - 1:
                                 raise ValueError(f"JSON解析失败: {e}")
                             time.sleep(retry_delay)
                             continue
@@ -330,31 +380,163 @@ class WirelessResourceScheduler:
                             self.statistics['inValid_runs'] += 1
                             self.statistics['valid'] = 0
                             print(f"⚠️ 无效分配: {valid_msg}")
-                            print(f"尝试 {attempt + 1} 失败")
-                            if attempt == max_retries - 1:
-                                raise ValueError(f"无效分配: {valid_msg}")
-                            time.sleep(retry_delay)
-                            continue
+                            raw_allocation = (
+                                decision.get('channel_allocation')
+                                if isinstance(decision, dict)
+                                else None
+                            )
+                            invalid_attempts.append(
+                                {
+                                    "attempt": attempt + 1,
+                                    "validation_error": valid_msg,
+                                    "allocation": raw_allocation,
+                                }
+                            )
+                            if (
+                                provider == 'ollama'
+                                and attempt < request_attempts - 1
+                            ):
+                                correction_details = []
+                                allocation_matrix = raw_allocation
+                                if (
+                                    isinstance(allocation_matrix, list)
+                                    and len(allocation_matrix) == self.config['num_channels']
+                                    and all(
+                                        isinstance(row, list)
+                                        and len(row) == self.config['num_users']
+                                        for row in allocation_matrix
+                                    )
+                                    and all(
+                                        isinstance(value, (int, float))
+                                        and value in (0, 1)
+                                        for row in allocation_matrix
+                                        for value in row
+                                    )
+                                ):
+                                    user_counts = [
+                                        sum(row[user] for row in allocation_matrix)
+                                        for user in range(self.config['num_users'])
+                                    ]
+                                    channel_counts = [
+                                        sum(row) for row in allocation_matrix
+                                    ]
+                                    correction_details.extend(
+                                        f"user column {user} (user {user + 1}) has "
+                                        f"{user_counts[user]} assignments "
+                                        f"(maximum {self.config['max_user_channels']})"
+                                        for user in range(self.config['num_users'])
+                                        if user_counts[user]
+                                        > self.config['max_user_channels']
+                                    )
+                                    correction_details.extend(
+                                        f"channel row {channel} has "
+                                        f"{channel_counts[channel]} assignments "
+                                        f"(maximum {self.config['max_channel_users']})"
+                                        for channel in range(self.config['num_channels'])
+                                        if channel_counts[channel]
+                                        > self.config['max_channel_users']
+                                    )
+                                correction_detail = (
+                                    " Specifically: "
+                                    + "; ".join(correction_details)
+                                    + "."
+                                    if correction_details
+                                    else ""
+                                )
+                                request_body["messages"].extend(
+                                    [
+                                        {"role": "assistant", "content": content},
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                f"Validation failed: {valid_msg}."
+                                                f"{correction_detail} Do not repeat the rejected "
+                                                "matrix. Change the minimum number of entries "
+                                                "needed to satisfy every listed limit, keep the "
+                                                "required matrix shape and binary values, and "
+                                                "output the complete corrected channel_allocation "
+                                                "JSON object only."
+                                            ),
+                                        },
+                                    ]
+                                )
+                                print(
+                                    "Allocation invalid; requesting a correction.",
+                                    flush=True,
+                                )
+                                continue
+                            if attempt == request_attempts - 1:
+                                if provider == 'ollama':
+                                    try:
+                                        repaired_matrix, removed_assignments = (
+                                            self._repair_capacity_violations(
+                                                raw_allocation
+                                            )
+                                        )
+                                    except ValueError as repair_error:
+                                        raise InvalidAllocationError(
+                                            "Could not repair invalid allocation "
+                                            f"after {request_attempts} requests: "
+                                            f"{repair_error}"
+                                        ) from repair_error
+
+                                    decision = dict(decision)
+                                    decision["channel_allocation"] = repaired_matrix
+                                    decision["allocation_repair"] = {
+                                        "applied": True,
+                                        "method": (
+                                            "maximum-cardinality feasible subset; "
+                                            "only remove model assignments"
+                                        ),
+                                        "raw_attempts": invalid_attempts,
+                                        "repaired_allocation": repaired_matrix,
+                                        "removed_assignments": removed_assignments,
+                                    }
+                                    is_valid, repair_validation = (
+                                        self.validate_allocation(decision)
+                                    )
+                                    if not is_valid:
+                                        raise RuntimeError(
+                                            "Capacity repair produced an invalid "
+                                            f"allocation: {repair_validation}"
+                                        )
+                                    print(
+                                        "Applied minimal deterministic capacity "
+                                        f"repair; removed {len(removed_assignments)} "
+                                        "assignments.",
+                                        flush=True,
+                                    )
+                                    valid_msg = repair_validation
+                                else:
+                                    raise ValueError(f"无效分配: {valid_msg}")
+                            else:
+                                time.sleep(retry_delay)
+                                continue
 
                         if is_valid:
+                            self.statistics['valid'] = 1
                             end_time = time.time()  # 记录API调用结束时间
                             response_time = end_time - start_time
-                            print(f"✅ API请求成功！响应时间: {response_time:.2f}秒")
+                            print(
+                                f"LLM allocation accepted in {response_time:.2f}s.",
+                                flush=True,
+                            )
                             self.response_times.append(response_time)  # 保存响应时间
                             self.statistics['response_times'].append(response_time)  # 保存到统计中
                             return decision
 
+                    except InvalidAllocationError:
+                        raise
                     except (KeyError, IndexError, TypeError, ValueError) as parse_err:
-                        print(f"⚠️ 响应解析错误 (尝试 {attempt + 1}/{max_retries}): {parse_err}")
-                        print(f"原始响应: {response.text[:500]}...")  # 只打印前500字符
-                        if attempt == max_retries - 1:
+                        print(f"⚠️ 响应解析错误 (尝试 {attempt + 1}/{request_attempts}): {parse_err}")
+                        if provider == 'ollama' or attempt == request_attempts - 1:
                             raise ValueError(f"响应解析错误: {parse_err}")
                         time.sleep(retry_delay)
                         continue
 
             except requests.exceptions.RequestException as e:
                 print(f"尝试 {attempt + 1} 失败: {e}")
-                if attempt == max_retries - 1:
+                if provider == 'ollama' or attempt == request_attempts - 1:
                     raise  # 如果所有重试都失败，抛出异常
                 time.sleep(retry_delay)
 
@@ -369,6 +551,8 @@ class WirelessResourceScheduler:
             # 检查维度
             if alloc_matrix.shape != (self.config['num_channels'], self.config['num_users']):
                 return False, f"矩阵维度应为({self.config['num_channels']}×{self.config['num_users']})"
+            if not np.all(np.isin(alloc_matrix, (0, 1))):
+                return False, "分配矩阵元素只能是0或1"
 
             # 检查用户约束
             user_channels = np.sum(alloc_matrix, axis=0)
@@ -383,8 +567,96 @@ class WirelessResourceScheduler:
                 return False, f"信道{bad_channels}超出最大用户数"
 
             return True, "验证通过"
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             return False, f"验证错误: {str(e)}"
+
+    def _repair_capacity_violations(self, allocation_matrix):
+        """Keep a maximum-cardinality feasible subset of model assignments."""
+        if (
+            not isinstance(allocation_matrix, list)
+            or len(allocation_matrix) != self.config['num_channels']
+            or any(
+                not isinstance(row, list)
+                or len(row) != self.config['num_users']
+                for row in allocation_matrix
+            )
+            or any(
+                not isinstance(value, (int, float)) or value not in (0, 1)
+                for row in allocation_matrix
+                for value in row
+            )
+        ):
+            raise ValueError(
+                "Only correctly shaped binary allocations can be repaired"
+            )
+
+        matrix = [
+            [int(value) for value in row]
+            for row in allocation_matrix
+        ]
+        num_channels = self.config['num_channels']
+        num_users = self.config['num_users']
+        source = 0
+        channel_start = 1
+        user_start = channel_start + num_channels
+        sink = user_start + num_users
+        residual = [[0] * (sink + 1) for _ in range(sink + 1)]
+
+        for channel in range(num_channels):
+            residual[source][channel_start + channel] = (
+                self.config['max_channel_users']
+            )
+            for user in range(num_users):
+                if matrix[channel][user]:
+                    residual[channel_start + channel][user_start + user] = 1
+
+        for user in range(num_users):
+            residual[user_start + user][sink] = self.config['max_user_channels']
+
+        while True:
+            parent = [-1] * (sink + 1)
+            parent[source] = source
+            queue = [source]
+            queue_index = 0
+            while queue_index < len(queue) and parent[sink] == -1:
+                node = queue[queue_index]
+                queue_index += 1
+                for neighbor, capacity in enumerate(residual[node]):
+                    if capacity > 0 and parent[neighbor] == -1:
+                        parent[neighbor] = node
+                        queue.append(neighbor)
+                        if neighbor == sink:
+                            break
+
+            if parent[sink] == -1:
+                break
+
+            node = sink
+            while node != source:
+                previous = parent[node]
+                residual[previous][node] -= 1
+                residual[node][previous] += 1
+                node = previous
+
+        repaired_matrix = [
+            [
+                int(residual[user_start + user][channel_start + channel] > 0)
+                if matrix[channel][user]
+                else 0
+                for user in range(num_users)
+            ]
+            for channel in range(num_channels)
+        ]
+        removed_assignments = [
+            {
+                "channel_index_0_based": channel,
+                "user_index_0_based": user,
+            }
+            for channel in range(num_channels)
+            for user in range(num_users)
+            if matrix[channel][user] and not repaired_matrix[channel][user]
+        ]
+        return repaired_matrix, removed_assignments
 
     def calculate_performance(self, channel_params, allocation, bitrate, para):
         """计算实际性能指标"""
@@ -413,8 +685,13 @@ class WirelessResourceScheduler:
 
     def save_simulation_result(self, channel_params, decision, performance):
         """保存仿真结果"""
+        config = {
+            key: value
+            for key, value in self.config.items()
+            if key != 'api_key'
+        }
         result = {
-            'config': self.config.copy(),
+            'config': config,
             'channel_parameters': channel_params,
             'llm_decision': decision,
             'performance_metrics': performance,
@@ -442,7 +719,6 @@ class WirelessResourceScheduler:
             gains[i] = self.cal_reward(i, In_bitRate, bitrate, para)
 
         prompt = self.build_llm_prompt(In_bitRate, bitrate, gains)
-        print(prompt)
         decision = self.call_llm_api(prompt)
         self.statistics['total_runs'] += 1
 
@@ -450,6 +726,12 @@ class WirelessResourceScheduler:
             if verbose: print("⚠️ 获取决策失败")
 
         performance = self.calculate_performance(In_bitRate, decision, bitrate, para)
+        repair_metadata = decision.get('allocation_repair', {})
+        performance['llm_requests'] = self.last_request_attempts
+        performance['allocation_repaired'] = bool(repair_metadata)
+        performance['repair_removed_assignments'] = len(
+            repair_metadata.get('removed_assignments', [])
+        )
 
         self._update_statistics(performance, decision)
 
@@ -487,9 +769,26 @@ class WirelessResourceScheduler:
                 'performance': performance
             }
 
-   
+    def _print_summary(self, verbose):
+        """打印统计摘要"""
+        if not verbose:
+            return
 
-   
+        print("\n=== 仿真统计 ===")
+        print(f"总运行: {self.statistics['total_runs']} | 有效: {self.statistics['valid']}")
+
+        if self.statistics['valid'] > 0:
+            print("\n平均性能:")
+            print(
+                f"• 系统增益: {np.mean(self.statistics['gain_history']):.2f} ± {np.std(self.statistics['gain_history']):.2f}"
+            )
+            print(
+                f"• 吞吐量: {np.mean(self.statistics['throughput_history']):.2f} ± {np.std(self.statistics['throughput_history']):.2f}"
+            )
+            print(
+                f"• 公平性: {np.mean(self.statistics['fairness_history']):.2f} ± {np.std(self.statistics['fairness_history']):.2f}"
+            )
+            print(f"\n最佳增益: {self.statistics['best_gain']:.2f}")
 
 
 

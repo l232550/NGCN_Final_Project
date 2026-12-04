@@ -138,14 +138,12 @@ class Maze(tk.Tk, object):
 
 
         for m in range(0, NumUE):
-            random.seed(None)
             r[m] = random.random() * radius
             flag = 1;
             while (flag == 1):
                 flag = 0;
                 if (r[m] < minDist or r[m]> maxDist):
                     flag = 1
-                    random.seed(None)
                     r[m] = random.random() * radius
                     continue;
 

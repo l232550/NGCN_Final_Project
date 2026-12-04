@@ -8,7 +8,7 @@ import videoRD
 NumUE = 6
 numRB = 4;
 B=180000;
-Power = 38;
+Power = 30;
 timeRB = 0.001;
 Tc = 10;
 
@@ -89,104 +89,44 @@ class MASR_SCMA:
     #     self.Arate = self.Arate
 
 
-    def MASR_update(self,loss, max_row, max_col):
+    def MASR_update(self, rates, max_row, max_col):
+        rates = np.asarray(rates, dtype=float)
+        expected_shape = (self.N_RB, self.N_ue)
+        if rates.shape != expected_shape:
+            raise ValueError(f"Expected RB-by-user rates with shape {expected_shape}")
+        if max_row < 1 or max_col < 1:
+            raise ValueError("SCMA allocation limits must be positive")
 
-        allocated_RB = [0]*NumUE
-        allocated_Bit = [0]*NumUE
-        total_bit_for_PF =[0]*NumUE
-        average_bitRate = [0]*NumUE
-        bitrateRB = [0] * NumUE
-        bitrate_PF = [0]*NumUE
-        average_bitrate_ref = self.Arate
-        bitrate_ref = [0.01]*NumUE
-        SNR = [0]*NumUE
+        allocation = np.zeros(expected_shape, dtype=int)
+        remaining_users = set(range(self.N_ue))
 
-
-        # 步骤1: 初始化
-        K_set = self.K_set.copy()
-        S_set = self.S_set.copy()
-
-        # 初始化最优因子图矩阵 (全0矩阵)
-        F_star = np.zeros((self.N_RB, self.N_ue), dtype=int)
-
-
-
-        for m in range(self.N_ue):
-            noise = 10.0 ** (-174.0 / 10.0) * B
-            SNR[m] = 10.0 ** ((Power - loss[m]) / 10.0) / (noise * numRB)
-            bitrate_ref[m] = B * math.log((1 + SNR[m]),2) /1000000
-
-
-        # 复制速率矩阵用于算法
-        bitrate_hat = bitrate_ref.copy()
-
-        print("初始化完成")
-
-        #print(f"初始速率矩阵形状: {bitrate_ref.shape}")
-
-        # 步骤2: 主循环
-        for iteration in range(self.N_ue):
-            if not S_set:
+        while remaining_users:
+            available_rbs = np.flatnonzero(
+                allocation.sum(axis=1) < max_row
+            )
+            if available_rbs.size == 0:
                 break
 
-            # 步骤3-6: 计算每个用户的N个最佳RB的速率和
-            r = np.zeros(len(S_set))
+            user_scores = {}
+            for user_index in remaining_users:
+                best_rbs = sorted(
+                    available_rbs,
+                    key=lambda rb_index: rates[rb_index, user_index],
+                    reverse=True,
+                )[:max_col]
+                user_scores[user_index] = sum(
+                    rates[rb_index, user_index] for rb_index in best_rbs
+                )
 
-            for i, user_idx in enumerate(S_set):
-                # 获取该用户在所有RB上的速率
-                user_rates = bitrate_hat[user_idx]
+            selected_user = max(user_scores, key=user_scores.get)
+            best_rbs = sorted(
+                available_rbs,
+                key=lambda rb_index: rates[rb_index, selected_user],
+                reverse=True,
+            )[:max_col]
+            allocation[best_rbs, selected_user] = 1
+            remaining_users.remove(selected_user)
 
-                # 选择N个最佳RB的速率和
-
-                r[i] = max_row*user_rates
-
-            # 步骤7: 选择具有最大和的用户
-            m_idx = np.argmax(r)
-            m = S_set[m_idx]  # 选择的用户索引
-
-            print(f"迭代 {iteration + 1}: 选择用户 {m}, 速率和 = {r[m_idx]:.4f}")
-
-            # 步骤8-17: 为该用户分配N个RB
-
-            allocated_count = 0
-            k = 0
-            while allocated_count < max_col:
-                if k == self.N_RB:
-                   break
-
-                if F_star[k, m] == 1:
-                    k += 1
-
-                # 检查该RB是否还可以分配更多用户
-                if np.sum(F_star[k, :]) < max_row:
-                    F_star[k, m] = 1
-                    allocated_count += 1
-                    print(f"  分配RB {k} 给用户 {m}")
-                elif np.sum(F_star[k, :]) == max_row:
-                    k += 1
-
-                    # 如果无法分配足够的RB，报错
-            # if allocated_count < max_col:
-            #     print(f"警告: 用户 {m} 只分配了 {allocated_count} 个RB，需要 {max_col} 个")
-
-
-            # 步骤19: 从用户集合中移除该用户
-            S_set.remove(m)
-
-            # 步骤20: 更新速率矩阵（由于干扰简化，这里不需要更新干扰）
-            # 对于剩余用户，保持原来的速率计算
-
-        for i in range(self.N_RB):
-            for j in range(self.N_ue):
-                if F_star[i][j] != 0:
-                    allocated_Bit[j] = allocated_Bit[j] + bitrate_hat[j] * timeRB
-
-
-        for m in range(self.N_ue):
-            average_bitRate[m] = allocated_Bit[m] / timeRB;
-            average_bitrate_ref[m] = (1 - 1 / Tc) * average_bitrate_ref[m] + average_bitRate[m] / Tc;
-
-
-        self.Arate = average_bitrate_ref
+        return allocation
 
 

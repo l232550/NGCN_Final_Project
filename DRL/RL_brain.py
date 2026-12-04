@@ -3,8 +3,6 @@ from tensorflow.keras.optimizers import RMSprop, Adam
 import numpy as np
 import matplotlib.pyplot as plt
 import math
-import tensorflow as tf
-import torch
 import videoRD
 import heapq
 
@@ -12,10 +10,72 @@ import heapq
 numUE = 6
 numRB = 4;
 B=180000;
-Power = 38;
+Power = 30;
 timeRB = 0.001;
 Tc = 10;
 output_shape = numUE
+
+
+def build_q_targets(q_values, next_q_values, action_indices, rewards, gamma):
+    targets = q_values.copy()
+    actions = np.asarray(action_indices)
+    if actions.ndim == 1:
+        batch_indices = np.arange(len(actions))
+        targets[batch_indices, actions] = (
+            rewards[batch_indices, actions]
+            + gamma * np.max(next_q_values, axis=1)
+        )
+    elif actions.shape == q_values.shape:
+        if not np.all(np.isin(actions, (0, 1))):
+            raise ValueError("Action masks must contain only 0 or 1")
+        action_mask = actions.astype(bool)
+        updated_targets = (
+            rewards + gamma * np.max(next_q_values, axis=1, keepdims=True)
+        )
+        targets[action_mask] = updated_targets[action_mask]
+    else:
+        raise ValueError("Actions must be indices or a Q-value-shaped binary mask")
+    return targets
+
+
+def build_observation(channel_rates, average_rates):
+    channel_rates = np.asarray(channel_rates, dtype=np.float32).reshape(-1)
+    average_rates = np.asarray(average_rates, dtype=np.float32).reshape(-1)
+    return np.concatenate((channel_rates, average_rates))
+
+
+def rate_for_action(channel_rates, user_index, rb_index=None):
+    channel_rates = np.asarray(channel_rates, dtype=float)
+    if channel_rates.ndim == 1:
+        return float(channel_rates[user_index])
+    if channel_rates.ndim == 2:
+        if rb_index is None:
+            return float(channel_rates[:, user_index].sum())
+        return float(channel_rates[rb_index, user_index])
+    raise ValueError("Channel rates must be a user vector or RB-by-user matrix")
+
+
+def action_mask(action, user_count):
+    action = np.asarray(action)
+    if action.ndim == 0:
+        user_index = int(action)
+        if user_index < 0 or user_index >= user_count:
+            raise ValueError("Action user index is out of range")
+        mask = np.zeros(user_count, dtype=bool)
+        mask[user_index] = True
+        return mask
+    if action.shape != (user_count,) or not np.all(np.isin(action, (0, 1))):
+        raise ValueError("Action must be a user index or a binary user mask")
+    return action.astype(bool)
+
+
+def jain_index(rates):
+    rates = np.asarray(rates, dtype=float)
+    denominator = len(rates) * np.square(rates).sum()
+    if denominator == 0:
+        return 0.0
+    return float(rates.sum() ** 2 / denominator)
+
 
 class MADQN:
     def __init__(self, n_features, n_actions, n_agents):
@@ -49,8 +109,6 @@ class MADQN:
         self.out_shape = numRB
 
     def create_eval(self, n_actions, n_features):
-        print((n_features,))
-
         # input_tensor = Input(shape=(n_features,))
         # x = layers.Dense(512, activation='relu')(input_tensor)
         # x = layers.Dense(512, activation='relu')(x)
@@ -65,7 +123,6 @@ class MADQN:
         output_tensor = layers.Dense(output_shape, activation='linear', name='predictions')(x)
 
         model = Model(input_tensor, output_tensor)
-        model.summary()
         return model
 
     def create_target(self, n_actions, n_features):
@@ -83,7 +140,6 @@ class MADQN:
         output_tensor = layers.Dense(output_shape, activation='linear', name='predictions')(x)
 
         model = Model(input_tensor, output_tensor)
-        model.summary()
         return model
 
     # def store_transition(self, s, a, r, s_):
@@ -102,6 +158,13 @@ class MADQN:
             if hasattr(layer, 'bias_initializer'):
                 layer.bias.assign(layer.bias_initializer(layer.bias.shape))
 
+        self.memory.fill(0)
+        self.memory_counter = 0
+        self.learn_step_counter = 0
+        self.epsilon = 0 if self.epsilon_increment is not None else self.epsilon_max
+        self.cost_his.clear()
+        self.model_eval.compile(optimizer=RMSprop(learning_rate=self.lr), loss='mse')
+
         for layer in self.model_target.layers:
             if hasattr(layer, 'kernel_initializer'):
                 layer.kernel.assign(layer.kernel_initializer(layer.kernel.shape))
@@ -113,7 +176,9 @@ class MADQN:
         if not hasattr(self, 'memory_counter'):
             self.memory_counter = 0
 
-        transition = np.hstack((l,b, a, r, l_,b_))  # 水平叠加,例如:np.hstack(([1,2],[3,4],[5,6])) => array(1 2 3 4 5 6)
+        transition = np.hstack(
+            (build_observation(l, b), a, r, build_observation(l_, b_))
+        )
         index = self.memory_counter % self.memory_size  # 后续经历覆盖老经历
         self.memory[index, :] = transition
         self.memory_counter += 1
@@ -129,19 +194,10 @@ class MADQN:
     #     return action
 
     def choose_action(self, In_bitRate,bitrate):
-        observation = np.hstack((In_bitRate,bitrate))
-
-
-        # 使用numpy.transpose()函数进行转置
-        # observation_T = observation.T
-        # observation_torch = tf.convert_to_tensor(observation, dtype=tf.float32)
-        observation_torch = torch.from_numpy(observation)
-        # observation_torch_T = observation_torch.view(1,40)
-        observation_torch_T = observation_torch.view(1, 2*numUE)
-        # print(observation_torch)
+        observation = build_observation(In_bitRate, bitrate)[np.newaxis, :]
         # print(self.model_eval.input)
         if np.random.uniform() < self.epsilon:
-            action_value = self.model_eval.predict(observation_torch_T)
+            action_value = self.model_eval(observation, training=False).numpy()
             action = np.argmax(action_value)  # 0，1，2，3表示动作
         else:
             action = np.random.randint(0, self.n_actions)
@@ -150,23 +206,14 @@ class MADQN:
 
 
     def choose_action_result(self, In_bitRate,bitrate):
-        observation = np.hstack((In_bitRate,bitrate))
-
-
-        # 使用numpy.transpose()函数进行转置
-        # observation_T = observation.T
-        # observation_torch = tf.convert_to_tensor(observation, dtype=tf.float32)
-        observation_torch = torch.from_numpy(observation)
-        # observation_torch_T = observation_torch.view(1,40)
-        observation_torch_T = observation_torch.view(1, 2*numUE)
+        observation = build_observation(In_bitRate, bitrate)[np.newaxis, :]
 
         if np.random.uniform() < self.epsilon:
-            action_value = self.model_eval.predict(observation_torch_T)
+            action_value = self.model_eval(observation, training=False).numpy()
         else:
-            X = np.random.uniform(0, max(In_bitRate), size=2*numUE)
-            observation_torch_X = torch.from_numpy(X)
-            observation_torch_XT = observation_torch_X.view(1, 2*numUE)
-            action_value = self.model_eval.predict(observation_torch_XT)
+            X = np.random.uniform(0, np.max(In_bitRate), size=self.n_features)
+            observation_X = np.asarray(X, dtype=np.float32)[np.newaxis, :]
+            action_value = self.model_eval(observation_X, training=False).numpy()
 
         return action_value.flatten().tolist()
 
@@ -220,45 +267,40 @@ class MADQN:
 
             # 检查是否满足列约束和行约束
             if column_counts[col] < j and total_selected[row] < i:
-                selected_matrix[row][col] = value
+                selected_matrix[row][col] = 1
                 column_counts[col] += 1
                 total_selected[row] += 1
         # print(selected_matrix)
         return selected_matrix
 
 
-    def cal_reward(self, action, In_bitrate, bitrate,para):
+    def cal_reward(
+        self, action, In_bitrate, bitrate, para, rb_index=None,
+        fairness_index=None,
+    ):
+        selected_users = action_mask(action, len(bitrate))
+        rates = np.asarray(In_bitrate, dtype=float)
+        if rates.ndim == 1:
+            instantaneous_rates = rates
+        elif rates.ndim == 2:
+            instantaneous_rates = (
+                rates.sum(axis=0) if rb_index is None else rates[rb_index]
+            )
+        else:
+            raise ValueError("Channel rates must be a user vector or RB-by-user matrix")
+        if instantaneous_rates.shape != selected_users.shape:
+            raise ValueError("Action mask and channel-rate user dimensions must match")
 
-        reward = [0] * numUE
-        bitrate_new = [0] * numUE
-        reward_1 = [0] * numUE
-        for i in range(numUE):
+        if fairness_index is None:
+            next_average = (1 - 1 / Tc) * np.asarray(bitrate, dtype=float)
+            next_average[selected_users] += instantaneous_rates[selected_users] / Tc
+            fairness_index = jain_index(next_average)
 
-
-            if i == action:
-                bitrate_new[i] = bitrate[i] + In_bitrate[i]/Tc;
-            else:
-                bitrate_new[i] =  bitrate[i]
-                # bitrate_new[i] = bitrate[i]
-
-            reward_1[i] = bitrate_new[i]-bitrate[i]
-
-        # reward_1 = In_bitrate
-        reward_fair_x = sum(bitrate)**2 / (len(bitrate)*sum([x**2 for x in bitrate]))
-        reward_fair_y = sum(bitrate_new) ** 2 / (len(bitrate_new) * sum([x ** 2 for x in bitrate_new]))
-
-        reward_2 = [(reward_fair_y-reward_fair_x) for x in reward_1]
-
-        for i in range(numUE):
-            if i == action:
-                reward_2[i] = reward_fair_y-reward_fair_x;
-            else:
-                reward_2[i] = 0;
-                # bitrate_new[i] = bitrate[i]
-
-        reward = [x + para*y for x, y in zip(reward_1, reward_2)]
-        # reward = bitrate
-        return reward
+        reward = np.zeros(len(selected_users))
+        reward[selected_users] = (
+            instantaneous_rates[selected_users] + para * fairness_index
+        )
+        return reward.tolist()
 
     # def cal_reward_tensor(self, q_bitrate, q_value,para):
     #     n_features = numUE
@@ -279,31 +321,23 @@ class MADQN:
             sample_index = np.random.choice(self.memory_size, size=self.batch_size)
         else:
             sample_index = np.random.choice(self.memory_counter, size=self.batch_size)
-        eval_act_index = [0]*self.batch_size
         batch_memory = self.memory[sample_index, :]
         # shuffle
         q_next = batch_memory[:, -self.n_features:]
         # q_next_value = self.cal_reward_tensor(q_next, self.model_target.predict(q_next),para)
-        q_next_value = self.model_target.predict(q_next)
+        q_next_value = self.model_target(q_next, training=False).numpy()
 
         q_eval = batch_memory[:, :self.n_features]
         # q_eval_value = self.cal_reward_tensor(q_eval, self.model_eval.predict(q_eval),para)
-        q_eval_value = self.model_eval.predict(q_eval)
+        q_eval_value = self.model_eval(q_eval, training=False).numpy()
 
         q_target_value = q_eval_value.copy()  # array不需要deepcopy
 
-        batch_index = np.arange(self.batch_size, dtype=np.int32)
         eval_act = batch_memory[:, self.n_features:self.n_features+numUE].astype(int)
-
-        # eval_act_index[batch_index] = np.argmax(eval_act[:batch_index])
-        for m in range(self.batch_size):
-            eval_act_index[m] = np.argmax(eval_act[m])
-
         reward = batch_memory[:, self.n_features+numUE:self.n_features + 2*numUE]
-        # 为了方便矩阵相减，q_target - q_eval， 它们的最大q值要放在同一个矩阵位置
-        for m in range(self.batch_size):
-            max_value = np.max(q_next_value[m])
-            q_target_value[m] =reward[m] +  self.gamma * max_value
+        q_target_value = build_q_targets(
+            q_eval_value, q_next_value, eval_act, reward, self.gamma
+        )
 
         # q_target_value =reward +  self.gamma * np.max(q_next_value, axis=1)
 
@@ -319,27 +353,46 @@ class MADQN:
 
 
 
-    def step(self, action, In_bitrate, bitrate,para):
+    def step(
+        self, action, In_bitrate, bitrate, para, rb_index=None,
+        fairness_index=None, next_average_rates=None,
+    ):
 
         #     reward = [0] * numUE
         #     bitrate_new = [0] * numUE
 
         bitrate_new = bitrate.copy()
 
-        reward = self.cal_reward(action, In_bitrate, bitrate_new,para)
+        reward = self.cal_reward(
+            action, In_bitrate, bitrate_new, para, rb_index, fairness_index
+        )
 
-        return reward ,  bitrate
+        next_bitrate = (
+            np.asarray(next_average_rates, dtype=float).copy()
+            if next_average_rates is not None
+            else bitrate
+        )
+        return reward, next_bitrate
 
 
-    def step_test(self, action, In_bitrate, bitrate,para):
+    def step_test(
+        self, action, In_bitrate, bitrate, para, rb_index=None,
+        fairness_index=None, next_average_rates=None,
+    ):
 
 
         bitrate_new = bitrate.copy()
 
-        reward = self.cal_reward(action, In_bitrate, bitrate_new,para)
+        reward = self.cal_reward(
+            action, In_bitrate, bitrate_new, para, rb_index, fairness_index
+        )
 
-
-        return reward , bitrate
+        next_bitrate = (
+            np.asarray(next_average_rates, dtype=float).copy()
+            if next_average_rates is not None
+            else bitrate
+        )
+        return reward, next_bitrate
 
 
     def plot_cost(self):

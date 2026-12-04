@@ -13,14 +13,8 @@ View more on my tutorial page: https://morvanzhou.github.io/tutorials/
 """
 import numpy as np
 import time
-import sys
 import math
 import random
-
-if sys.version_info.major == 2:
-    import Tkinter as tk
-else:
-    import tkinter as tk
 
 UNIT = 40   # pixels
 MAZE_H = 4  # grid height
@@ -41,8 +35,9 @@ simulation_times = 100;
 sim_Seq = 10;
 sim_Times = 50;
 ###########################################
-Power = 38;
+Power = 30;
 Power_add=10;
+DOPPLER_HZ = 30.0
 ###########################################
 radius=0.5;
 minDist = 0.2;
@@ -51,13 +46,25 @@ penetration_loss = 30.0;
 ###########################################
 
 
+def _jakes_correlation(doppler_hz, interval_seconds):
+    argument = 2 * math.pi * doppler_hz * interval_seconds
+    term = 1.0
+    correlation = term
+    order = 1
+    while True:
+        term *= -(argument * argument / 4) / (order * order)
+        correlation += term
+        if abs(term) < 1e-14:
+            return correlation
+        order += 1
 
-class Maze(tk.Tk, object):
+
+
+class Maze:
     def __init__(self):
-        super(Maze, self).__init__()
         self.action_space = range(1, NumUE+1)
         self.n_actions = len(self.action_space)
-        self.n_features = 2*NumUE
+        self.n_features = NumUE * numRB + NumUE
         # self.title('maze')
         # self.geometry('{0}x{1}'.format(MAZE_H * UNIT, MAZE_H * UNIT))
         self._build_maze()
@@ -68,6 +75,8 @@ class Maze(tk.Tk, object):
         self.Loss = np.zeros((NumUE,numRB))
         self.n_actions = NumUE
         self.r_direction_init = np.zeros(NumUE)
+        self._channel_rng = np.random.default_rng(0)
+        self._fading = np.ones((NumUE, numRB), dtype=np.complex128)
 
         ############################################ 赋值移动速度
         self.rate[0] = 10*para
@@ -145,18 +154,46 @@ class Maze(tk.Tk, object):
 
 
         for m in range(0, NumUE):
-            random.seed(None)
             r[m] = random.random() * radius
             flag = 1;
             while (flag == 1):
                 flag = 0;
                 if (r[m] < minDist or r[m]> maxDist):
                     flag = 1
-                    random.seed(None)
                     r[m] = random.random() * radius
                     continue;
 
         self.r_init = r
+
+    def reset_channel(self, seed):
+        self._channel_rng = np.random.default_rng(seed)
+        self._fading = self._draw_rayleigh_channel()
+
+    def _draw_rayleigh_channel(self):
+        shape = (self.NumUE, self.NumRB)
+        real = self._channel_rng.standard_normal(shape)
+        imaginary = self._channel_rng.standard_normal(shape)
+        return (real + 1j * imaginary) / math.sqrt(2)
+
+    def _advance_channel(self):
+        correlation = _jakes_correlation(DOPPLER_HZ, timeRB)
+        innovation_scale = math.sqrt(max(0.0, 1.0 - correlation ** 2))
+        innovation = self._draw_rayleigh_channel()
+        self._fading = correlation * self._fading + innovation_scale * innovation
+
+    def _path_loss_db(self, r_move):
+        distances = np.asarray(r_move, dtype=float)
+        if distances.shape != (self.NumUE,):
+            raise ValueError(f"Expected {self.NumUE} user distances")
+
+        fading_power = np.abs(self._fading) ** 2
+        fading_power = np.maximum(fading_power, np.finfo(float).tiny)
+        return (
+            128.1
+            + 37.6 * np.log10(distances[:, np.newaxis])
+            + penetration_loss
+            - 10 * np.log10(fading_power)
+        )
 
 
 
@@ -183,55 +220,49 @@ class Maze(tk.Tk, object):
                         rate_direction_next[m] = 0
                         r_move_next[m] = minDist + (minDist - r_move[m])
 
+        self._advance_channel()
 
         return r_move_next, rate_direction_next
 
     def Loss_cal(self, r_move):
-         Dis = [0]*NumUE
-         tmp_loss = [0]*NumUE
-
-         r = r_move.copy()
-
-         for m in range(self.NumUE):
-            # for n in range(self.NumRB):
-            Dis[m]=r[m]
-
-            x1= np.random.normal(0, 0.5, size=None)
-            x2= np.random.normal(0, 0.5, size=None)
-            x=abs((x1+x2)*4)
-            x=0
-            print(m, Dis[m])
-            tmp_loss[m] = 128.1 + 37.6*math.log10(Dis[m]) + x + penetration_loss
-
-         return tmp_loss
+         return self._path_loss_db(r_move).T.tolist()
 
 
 
     def In_bitrate_cal(self, r_move):
-         Dis = [0]*NumUE
-         tmp_loss = [0]*NumUE
-         tmp_bitrate = [0]*NumUE
-         r = r_move
+         path_loss_db = self._path_loss_db(r_move)
          noise = 10.0 ** (-174.0 / 10.0) * B
-         SNR = [0]*NumUE
+         snr = 10.0 ** ((Power - path_loss_db) / 10.0) / (noise * numRB)
+         return (B * np.log2(1 + snr) / 1000000).T.tolist()
 
-         for m in range(self.NumUE):
-            # for n in range(self.NumRB):
-            Dis[m]=r[m]
-            x1= np.random.normal(0, 0.5, size=None)
-            x2= np.random.normal(0, 0.5, size=None)
-            x=abs((x1+x2)*4)
-            x = 0
-            tmp_loss[m] = 128.1 + 37.6*math.log10(Dis[m]) + x + penetration_loss
+    def allocated_bitrate_cal(self, r_move, allocation):
+        allocation = np.asarray(allocation)
+        expected_shape = (self.NumRB, self.NumUE)
+        if allocation.shape != expected_shape:
+            raise ValueError(f"Expected RB-by-user allocation with shape {expected_shape}")
+        if not np.all(np.isin(allocation, (0, 1))):
+            raise ValueError("Allocation entries must be binary")
 
+        path_loss_db = self._path_loss_db(r_move).T
+        received_power = 10.0 ** ((Power - path_loss_db) / 10.0)
+        channel_gain = 10.0 ** (-path_loss_db / 10.0)
+        noise_power = 10.0 ** (-174.0 / 10.0) * B * numRB
+        rates = np.zeros(expected_shape)
 
-            SNR[m] = 10.0 ** ((Power - tmp_loss[m]) / 10.0) / (noise * numRB)
-            bitrateRB = B * math.log((1 + SNR[m]), 2)/1000000
-            # tmp_bitrate[m] = bitrateRB / timeRB
-            tmp_bitrate[m] = bitrateRB
+        for rb_index in range(self.NumRB):
+            allocated_users = np.flatnonzero(allocation[rb_index])
+            for user_index in allocated_users:
+                weaker_users = allocated_users[
+                    channel_gain[rb_index, allocated_users]
+                    < channel_gain[rb_index, user_index]
+                ]
+                interference = received_power[rb_index, weaker_users].sum()
+                sinr = received_power[rb_index, user_index] / (
+                    noise_power + interference
+                )
+                rates[rb_index, user_index] = B * np.log2(1 + sinr) / 1000000
 
-
-         return tmp_bitrate
+        return rates
 
 
     # def call_multipath(self):

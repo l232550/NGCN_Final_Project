@@ -1,0 +1,10 @@
+DRL/.venv/
+DRL/outputs/
+DRL/__pycache__/
+DRL/*.pyc
+DRL/app.log
+DRLLLM/.venv/
+DRLLLM/outputs/
+DRLLLM/training_data/
+DRLLLM/__pycache__/
+DRLLLM/*.pyc

@@ -1,5 +1,8 @@
+import argparse
+import csv
+import random
 from maze_env import Maze
-from RL_brain import MADQN
+from RL_brain import MADQN, jain_index
 from RL_brain_SCMA import MADQN_SCMA
 from RL_brain_all_allo import DQN
 from PF_algorithm import PF_alg
@@ -7,12 +10,14 @@ from keras.utils import to_categorical
 import videoRD
 import matplotlib.pyplot as plt
 import numpy as np
-import logging
 from MASR import MASR_SCMA
+from pathlib import Path
+import tensorflow as tf
 
 Eposide = 2500
-run_loop = 10
 NumUE = 6
+SEED = 42
+RUN_INDEX = 1
 reward_PF = []
 reward_MASR_4_2 = []
 
@@ -27,6 +32,14 @@ result_fair_MARL_scma_4_2 = []
 result_fair_MARL_scma_2_1 = []
 result_fair_MASR_4_2 = []
 result_fair_PF = []
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
+
+
+def save_plot(filename):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    plt.savefig(OUTPUT_DIR / filename, format="pdf")
+    plt.close()
 
 
 CalEposide = 1500
@@ -58,9 +71,144 @@ df = 3;
 #     plt.xlabel('training steps')
 #     plt.legend()
 #     plt.show()
-# para = [1,10,20,50,80,100]
-# para = [1,10,100]
-para = [50.01,50.02,50.03,50.04,50.05]
+para = [1, 10, 100]
+
+
+def report_progress(algorithm, episode):
+    interval = max(1, min(100, Eposide // 20))
+    if (episode + 1) % interval == 0 or episode + 1 == Eposide:
+        print(f"{algorithm}: episode {episode + 1}/{Eposide}", flush=True)
+
+
+def add_result(results, parameter, algorithm, user_rates, fairness):
+    row = {
+        "run": RUN_INDEX,
+        "seed": SEED,
+        "episodes": Eposide,
+        "evaluation_episodes": Eposide - CalEposide,
+        "fairness_weight": parameter,
+        "algorithm": algorithm,
+        "mean_rate_mbps": float(np.mean(user_rates)),
+        "jain_fairness": float(fairness),
+    }
+    row.update({
+        f"ue_{index + 1}_mean_rate_mbps": float(rate)
+        for index, rate in enumerate(user_rates)
+    })
+    results.append(row)
+
+
+def save_results(results):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUTPUT_DIR / "paper_metrics.csv"
+    columns = [
+        "run",
+        "seed",
+        "episodes",
+        "evaluation_episodes",
+        "fairness_weight",
+        "algorithm",
+        "mean_rate_mbps",
+        "jain_fairness",
+        *(f"ue_{index + 1}_mean_rate_mbps" for index in range(NumUE)),
+    ]
+    with path.open("w", newline="", encoding="utf-8") as results_file:
+        writer = csv.DictWriter(results_file, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(results)
+    print(f"Saved metrics: {path}", flush=True)
+
+
+def summarize_results(results):
+    metric_names = [
+        "mean_rate_mbps",
+        "jain_fairness",
+        *(f"ue_{index + 1}_mean_rate_mbps" for index in range(NumUE)),
+    ]
+    grouped = {}
+    for row in results:
+        key = (row["fairness_weight"], row["algorithm"])
+        grouped.setdefault(key, []).append(row)
+
+    summaries = []
+    for (parameter, algorithm), rows in sorted(grouped.items()):
+        summary = {
+            "fairness_weight": parameter,
+            "algorithm": algorithm,
+            "runs": len(rows),
+        }
+        for metric in metric_names:
+            values = np.asarray([row[metric] for row in rows], dtype=float)
+            summary[f"{metric}_mean"] = float(np.mean(values))
+            summary[f"{metric}_std"] = float(
+                np.std(values, ddof=1) if len(values) > 1 else 0.0
+            )
+        summaries.append(summary)
+    return summaries
+
+
+def save_summary_results(summaries):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUTPUT_DIR / "paper_metrics_summary.csv"
+    metric_names = [
+        "mean_rate_mbps",
+        "jain_fairness",
+        *(f"ue_{index + 1}_mean_rate_mbps" for index in range(NumUE)),
+    ]
+    columns = [
+        "fairness_weight",
+        "algorithm",
+        "runs",
+        *(
+            name
+            for metric in metric_names
+            for name in (f"{metric}_mean", f"{metric}_std")
+        ),
+    ]
+    with path.open("w", newline="", encoding="utf-8") as results_file:
+        writer = csv.DictWriter(results_file, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(summaries)
+    print(f"Saved summary metrics: {path}", flush=True)
+
+
+def plot_summary(summaries):
+    algorithms = sorted({row["algorithm"] for row in summaries})
+    for metric, title, ylabel, filename in (
+        (
+            "mean_rate_mbps",
+            "Mean throughput by fairness weight",
+            "Mean rate (Mbps)",
+            "summary_mean_rate.pdf",
+        ),
+        (
+            "jain_fairness",
+            "Jain fairness by fairness weight",
+            "Jain fairness",
+            "summary_jain_fairness.pdf",
+        ),
+    ):
+        plt.figure()
+        for algorithm in algorithms:
+            rows = sorted(
+                (row for row in summaries if row["algorithm"] == algorithm),
+                key=lambda row: row["fairness_weight"],
+            )
+            plt.errorbar(
+                [row["fairness_weight"] for row in rows],
+                [row[f"{metric}_mean"] for row in rows],
+                yerr=[row[f"{metric}_std"] for row in rows],
+                marker="o",
+                capsize=3,
+                label=algorithm,
+            )
+        plt.title(title)
+        plt.xlabel("Fairness weight")
+        plt.ylabel(ylabel)
+        plt.legend()
+        save_plot(filename)
+
+
 def  plot_cost_1(para):
     plt.figure()
     plt.plot(np.arange(len(reward_PF)), reward_PF, "b-", label="PF")
@@ -79,9 +227,7 @@ def  plot_cost_1(para):
     #
     # plt.savefig(pic_name, format='eps', dpi=300, bbox_inches='tight')
 
-    pic_name = "/home/zmc/PF_and_MARL_" + str(para) + ".pdf"
-
-    plt.savefig(pic_name, format='pdf')
+    save_plot("PF_and_MARL_" + str(para) + ".pdf")
 
     # plt.show()
 
@@ -107,9 +253,7 @@ def plot_cost_2(para):
     # plt.savefig(pic_name, format='eps', dpi=300, bbox_inches='tight')
 
 
-    pic_name = "/home/zmc/MARL_and_MARL_SCMA_" + str(para) + ".pdf"
-
-    plt.savefig(pic_name, format='pdf')
+    save_plot("MARL_and_MARL_SCMA_" + str(para) + ".pdf")
 
     # plt.show()
 
@@ -154,9 +298,7 @@ def plot_cost_3(CDF_PF,CDF_MARL , CDF_MARL_scma_4_2,CDF_MARL_scma_2_1,  CDF_MASR
     plt.ylabel('CDF', fontsize=16)
     plt.legend(fontsize=10)
 
-    pic_name = "/home/zmc/CDF_" + str(para) + ".pdf"
-
-    plt.savefig(pic_name, format='pdf')
+    save_plot("CDF_" + str(para) + ".pdf")
 
     # plt.show()
 
@@ -289,7 +431,7 @@ def plot_cost_4(result_fair_MARL,CDF_MARL_scma_4_2,CDF_MARL_scma_2_1,CDF_PF,CDF_
     plt.legend(fontsize=10)
 
     # plt.savefig("Jain’s fairness 1.eps", format='eps', dpi=300, bbox_inches='tight')
-    plt.savefig("/home/zmc/Jains_fairness_1.pdf", format='pdf')
+    save_plot("Jains_fairness_1.pdf")
     # plt.show()
 
 
@@ -330,7 +472,7 @@ def plot_cost_5(result_fair_MARL,CDF_MARL_scma_4_2,CDF_MARL_scma_2_1):
     plt.legend(fontsize=10)
 
     # plt.savefig("Jain’s fairness 2.eps", format='eps', dpi=300, bbox_inches='tight')
-    plt.savefig("/home/zmc/Jains_fairness_2.pdf", format='pdf')
+    save_plot("Jains_fairness_2.pdf")
     # plt.show()
 
 
@@ -363,6 +505,7 @@ def rl_run():
     #step = 0
     RL_lable = "Reward for PF"
 
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     bitrate = RL.bitrate_init
@@ -407,21 +550,12 @@ def rl_run():
 
 
 def marl_run(para):
-    #step = 0
-    RL_lable = "Reward for MADQN"
-    logging.basicConfig(level=logging.DEBUG,
-                        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-                        filename='app.log',  # 日志输出到文件
-                        filemode='a')  # 追加模式
-    logger = logging.getLogger(__name__)
-
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     bitrate = [0.0001] * env.NumUE
     In_bitRate = env.In_bitrate_cal(r)
     actions = [0] * env.NumRB
-    allocated_Bit = [0] * env.NumUE
-    average_bitRate = [0] * env.NumUE
     bitrate_RD = [0] * env.NumUE
     CDF_MARL = [0] * NumUE
     JFI_MARL = 0
@@ -434,56 +568,44 @@ def marl_run(para):
         r_, r_direction_ = env.Dis_update(r, r_direction)
         In_bitRate_ = env.In_bitrate_cal(r_)
         bitrate_epo = bitrate.copy()
-        allocated_Bit = [0] * env.NumUE
-        average_bitRate = [0] * env.NumUE
 
         actions_result = [[0 for _ in range(env.NumUE)] for _ in range(env.NumRB)]
         for i, MARL in enumerate(MARLs):
-
-            actions[i] = MARL.choose_action(In_bitRate, bitrate_epo)
-
             actions_result[i] = MARL.choose_action_result(In_bitRate, bitrate_epo)
-
-            action_userIndex = to_categorical(actions[i], env.NumUE)
-
-            reward,bitrate_epo_ = MARL.step(actions[i], In_bitRate_, bitrate_epo,para)
-            # 记忆库存储（s,a,r,s_)
-
-            logger.debug(str(eposide) + ":"+" RB Seq: " + str(i) + " action value " + str(actions[i]) + " reward value " + str(reward))
-            MARL.store_transition(In_bitRate,bitrate_epo,action_userIndex,reward,In_bitRate_,bitrate_epo_)
-
-            # for k in range(env.NumUE):
-            #     if k != actions[i]:
-            #         action_userIndex = to_categorical(k, env.NumUE)
-            #         reward, bitrate_epo_ = MARL.step_test(k, In_bitRate_, bitrate_epo,para)
-            #         MARL.store_transition(In_bitRate, bitrate_epo, action_userIndex, reward, In_bitRate_, bitrate_epo_)
-
-            # actions[i] = MARL.choose_action(In_bitRate, bitrate)
-            # action_userIndex = to_categorical(actions[i], env.NumUE)
-            #
-            # reward,In_bitRate_,bitrate_ = MARL.step(actions[i], Loss_, bitrate)
-            # # 记忆库存储（s,a,r,s_)
-            # MARL.store_transition(In_bitRate,bitrate,action_userIndex,reward,In_bitRate_,bitrate_)
-
-
-            if (eposide > 200) and (eposide % 5 == 0):
-                # 记忆库大于200时才开始学习，每5步学习一次
-                MARL.learn(para)
-
-            # allocated_Bit[actions[i]] = allocated_Bit[actions[i]] + In_bitRate[actions[i]] * timeRB;
+            actions[i] = int(np.argmax(actions_result[i]))
 
         actions_result_value = MARL.greedy_cal(actions_result, 1, 8)
+        allocation = np.asarray(actions_result_value, dtype=int)
+        allocated_rates = env.allocated_bitrate_cal(r_, allocation)
+        served_rates = allocated_rates.sum(axis=0)
+        next_bitrate = (1 - 1 / Tc) * np.asarray(bitrate_epo) + served_rates / Tc
+        fairness_index = jain_index(next_bitrate)
 
-        for i in range(env.NumRB):
-            for j in range(env.NumUE):
-                if actions_result_value[i][j] != 0:
-                    allocated_Bit[j] = allocated_Bit[j] + In_bitRate[j] * timeRB
+        for i, MARL in enumerate(MARLs):
+            action_user_index = to_categorical(actions[i], env.NumUE)
+            reward, bitrate_epo_ = MARL.step(
+                actions[i],
+                allocated_rates,
+                bitrate_epo,
+                para,
+                rb_index=i,
+                fairness_index=fairness_index,
+                next_average_rates=next_bitrate,
+            )
+            MARL.store_transition(
+                In_bitRate,
+                bitrate_epo,
+                action_user_index,
+                reward,
+                In_bitRate_,
+                bitrate_epo_,
+            )
+            if eposide > 200 and eposide % 5 == 0:
+                MARL.learn(para)
 
         r = r_.copy()
         r_direction = r_direction_.copy()
-        for m in range(env.NumUE):
-            average_bitRate[m] = allocated_Bit[m] / timeRB;
-            bitrate[m] = (1 - 1 / Tc) * bitrate[m] + average_bitRate[m] / Tc;
+        bitrate = next_bitrate.tolist()
         In_bitRate = env.In_bitrate_cal(r)
 
         # if eposide >= CalEposide:
@@ -499,6 +621,7 @@ def marl_run(para):
             # bitrate_value = sum(bitrate_RD) / len(bitrate_RD)
         bitrate_value = sum(bitrate) / len(bitrate)
         reward_MARL.append(bitrate_value)
+        report_progress("MARL", eposide)
 
 
     for u in range(NumUE):
@@ -513,14 +636,11 @@ def scma_run_2_1(max_row, max_col,para):
     #step = 0
     RL_lable = "Reward for MADQN_SCMA"
 
-
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     bitrate = [0.0001] * env.NumUE
     In_bitRate = env.In_bitrate_cal(r)
-    actions = [0] * env.NumRB
-    allocated_Bit = [0] * env.NumUE
-    average_bitRate = [0] * env.NumUE
     bitrate_RD = [0] * env.NumUE
     CDF_MARL_scma = [0] * NumUE
     JFI_MARL = 0
@@ -532,56 +652,48 @@ def scma_run_2_1(max_row, max_col,para):
         r_, r_direction_ = env.Dis_update(r, r_direction)
         In_bitRate_ = env.In_bitrate_cal(r_)
         bitrate_epo = bitrate.copy()
-        allocated_Bit = [0] * env.NumUE
-        average_bitRate = [0] * env.NumUE
         actions_scma = [[0 for _ in range(env.NumUE)] for _ in range(env.NumRB)]
 
 
         for i, MARL_scma in enumerate(MARLs_scma):
 
-            actions[i] = MARL_scma.choose_action(In_bitRate, bitrate_epo)
-
             actions_scma[i] = MARL_scma.choose_action_scma(In_bitRate, bitrate_epo)
-
-            action_userIndex = to_categorical(actions[i], env.NumUE)
-
-            reward,bitrate_epo_ = MARL_scma.step(actions[i], In_bitRate_, bitrate_epo,para)
-            # 记忆库存储（s,a,r,s_)
-            MARL_scma.store_transition(In_bitRate,bitrate_epo,action_userIndex,reward,In_bitRate_,bitrate_epo_)
-
-            # for k in range(env.NumUE):
-            #     if k != actions[i]:
-            #         action_userIndex = to_categorical(k, env.NumUE)
-            #         reward, bitrate_epo_ = MARL_scma.step_test(k, In_bitRate_, bitrate_epo,para)
-            #         MARL_scma.store_transition(In_bitRate, bitrate_epo, action_userIndex, reward, In_bitRate_, bitrate_epo_)
-
-            # actions[i] = MARL.choose_action(In_bitRate, bitrate)
-            # action_userIndex = to_categorical(actions[i], env.NumUE)
-            #
-            # reward,In_bitRate_,bitrate_ = MARL.step(actions[i], Loss_, bitrate)
-            # # 记忆库存储（s,a,r,s_)
-            # MARL.store_transition(In_bitRate,bitrate,action_userIndex,reward,In_bitRate_,bitrate_)
-
-
-            if (eposide > 200) and (eposide % 5 == 0):
-                # 记忆库大于200时才开始学习，每5步学习一次
-                MARL_scma.learn(para)
-
-            # allocated_Bit[actions[i]] = allocated_Bit[actions[i]] + In_bitRate[actions[i]] * timeRB;
         # print(actions_scma)
         actions_scma_result = MARL_scma.greedy_cal(actions_scma, max_row, max_col)
+        allocation = np.asarray(actions_scma_result, dtype=int)
+        allocated_rates = env.allocated_bitrate_cal(r_, allocation)
+        served_rates = allocated_rates.sum(axis=0)
+        next_bitrate = (1 - 1 / Tc) * np.asarray(bitrate_epo) + served_rates / Tc
+        fairness_index = jain_index(next_bitrate)
 
-        for i in range(env.NumRB):
-            for j in range(env.NumUE):
-                if actions_scma_result[i][j] != 0:
-                    allocated_Bit[j] = allocated_Bit[j] + In_bitRate[j] * timeRB
-
+        for i, MARL_scma in enumerate(MARLs_scma):
+            allocated_users = np.flatnonzero(allocation[i])
+            if allocated_users.size == 0:
+                continue
+            action = allocation[i].copy()
+            reward, bitrate_epo_ = MARL_scma.step(
+                action,
+                allocated_rates,
+                bitrate_epo,
+                para,
+                rb_index=i,
+                fairness_index=fairness_index,
+                next_average_rates=next_bitrate,
+            )
+            MARL_scma.store_transition(
+                In_bitRate,
+                bitrate_epo,
+                action,
+                reward,
+                In_bitRate_,
+                bitrate_epo_,
+            )
+            if eposide > 200 and eposide % 5 == 0:
+                MARL_scma.learn(para)
 
         r = r_.copy()
         r_direction = r_direction_.copy()
-        for m in range(env.NumUE):
-            average_bitRate[m] = allocated_Bit[m] / timeRB;
-            bitrate[m] = (1 - 1 / Tc) * bitrate[m] + average_bitRate[m] / Tc;
+        bitrate = next_bitrate.tolist()
         In_bitRate = env.In_bitrate_cal(r)
 
         # if eposide >= CalEposide:
@@ -591,11 +703,11 @@ def scma_run_2_1(max_row, max_col,para):
             bitrate_RD[u] = videoRD.video_RD_value(bitrate[u], u)
             if eposide >= CalEposide:
                 CDF_MARL_scma[u] += bitrate[u]
-        print(bitrate)
         # bitrate_value = sum(bitrate_RD) / len(bitrate_RD)
         bitrate_value = sum(bitrate) / len(bitrate)
 
         reward_MARL_scma_2_1.append(bitrate_value)
+        report_progress("MARL_SCMA_2_1", eposide)
 
 
     for u in range(NumUE):
@@ -610,14 +722,11 @@ def scma_run_4_2(max_row, max_col,para):
     #step = 0
     RL_lable = "Reward for MADQN_SCMA"
 
-
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     bitrate = [0.0001] * env.NumUE
     In_bitRate = env.In_bitrate_cal(r)
-    actions = [0] * env.NumRB
-    allocated_Bit = [0] * env.NumUE
-    average_bitRate = [0] * env.NumUE
     bitrate_RD = [0] * env.NumUE
     CDF_MARL_scma = [0] * NumUE
     JFI_MARL = 0
@@ -629,56 +738,48 @@ def scma_run_4_2(max_row, max_col,para):
         r_, r_direction_ = env.Dis_update(r, r_direction)
         In_bitRate_ = env.In_bitrate_cal(r_)
         bitrate_epo = bitrate.copy()
-        allocated_Bit = [0] * env.NumUE
-        average_bitRate = [0] * env.NumUE
         actions_scma = [[0 for _ in range(env.NumUE)] for _ in range(env.NumRB)]
 
 
         for i, MARL_scma in enumerate(MARLs_scma):
 
-            actions[i] = MARL_scma.choose_action(In_bitRate, bitrate_epo)
-
             actions_scma[i] = MARL_scma.choose_action_scma(In_bitRate, bitrate_epo)
-
-            action_userIndex = to_categorical(actions[i], env.NumUE)
-
-            reward,bitrate_epo_ = MARL_scma.step(actions[i], In_bitRate_, bitrate_epo,para)
-            # 记忆库存储（s,a,r,s_)
-            MARL_scma.store_transition(In_bitRate,bitrate_epo,action_userIndex,reward,In_bitRate_,bitrate_epo_)
-
-            # for k in range(env.NumUE):
-            #     if k != actions[i]:
-            #         action_userIndex = to_categorical(k, env.NumUE)
-            #         reward, bitrate_epo_ = MARL_scma.step_test(k, In_bitRate_, bitrate_epo,para)
-            #         MARL_scma.store_transition(In_bitRate, bitrate_epo, action_userIndex, reward, In_bitRate_, bitrate_epo_)
-
-            # actions[i] = MARL.choose_action(In_bitRate, bitrate)
-            # action_userIndex = to_categorical(actions[i], env.NumUE)
-            #
-            # reward,In_bitRate_,bitrate_ = MARL.step(actions[i], Loss_, bitrate)
-            # # 记忆库存储（s,a,r,s_)
-            # MARL.store_transition(In_bitRate,bitrate,action_userIndex,reward,In_bitRate_,bitrate_)
-
-
-            if (eposide > 200) and (eposide % 5 == 0):
-                # 记忆库大于200时才开始学习，每5步学习一次
-                MARL_scma.learn(para)
-
-            # allocated_Bit[actions[i]] = allocated_Bit[actions[i]] + In_bitRate[actions[i]] * timeRB;
         # print(actions_scma)
         actions_scma_result = MARL_scma.greedy_cal(actions_scma, max_row, max_col)
+        allocation = np.asarray(actions_scma_result, dtype=int)
+        allocated_rates = env.allocated_bitrate_cal(r_, allocation)
+        served_rates = allocated_rates.sum(axis=0)
+        next_bitrate = (1 - 1 / Tc) * np.asarray(bitrate_epo) + served_rates / Tc
+        fairness_index = jain_index(next_bitrate)
 
-        for i in range(env.NumRB):
-            for j in range(env.NumUE):
-                if actions_scma_result[i][j] != 0:
-                    allocated_Bit[j] = allocated_Bit[j] + In_bitRate[j] * timeRB
-
+        for i, MARL_scma in enumerate(MARLs_scma):
+            allocated_users = np.flatnonzero(allocation[i])
+            if allocated_users.size == 0:
+                continue
+            action = allocation[i].copy()
+            reward, bitrate_epo_ = MARL_scma.step(
+                action,
+                allocated_rates,
+                bitrate_epo,
+                para,
+                rb_index=i,
+                fairness_index=fairness_index,
+                next_average_rates=next_bitrate,
+            )
+            MARL_scma.store_transition(
+                In_bitRate,
+                bitrate_epo,
+                action,
+                reward,
+                In_bitRate_,
+                bitrate_epo_,
+            )
+            if eposide > 200 and eposide % 5 == 0:
+                MARL_scma.learn(para)
 
         r = r_.copy()
         r_direction = r_direction_.copy()
-        for m in range(env.NumUE):
-            average_bitRate[m] = allocated_Bit[m] / timeRB;
-            bitrate[m] = (1 - 1 / Tc) * bitrate[m] + average_bitRate[m] / Tc;
+        bitrate = next_bitrate.tolist()
         In_bitRate = env.In_bitrate_cal(r)
 
         # if eposide >= CalEposide:
@@ -693,8 +794,8 @@ def scma_run_4_2(max_row, max_col,para):
         bitrate_value = sum(bitrate) / len(bitrate)
 
         reward_MARL_scma_4_2.append(bitrate_value)
+        report_progress("MARL_SCMA_3_2", eposide)
 
-    print(bitrate)
     for u in range(NumUE):
         CDF_MARL_scma[u] = CDF_MARL_scma[u]/(Eposide-CalEposide)
     JFI_MARL = sum(CDF_MARL_scma) ** 2 / (len(CDF_MARL_scma) * sum([x ** 2 for x in CDF_MARL_scma]))
@@ -702,6 +803,7 @@ def scma_run_4_2(max_row, max_col,para):
 
 def pf_run():
     # step = 0
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     CDF_PF = [0] * NumUE
@@ -710,8 +812,8 @@ def pf_run():
     for eposide in range(Eposide):
         # 初始化状态
 
-        Loss_PF = env.Loss_cal(r)
-        PF.PF_update(Loss_PF)
+        Rates_PF = env.In_bitrate_cal(r)
+        PF.PF_update(Rates_PF)
         r_, r_direction_ = env.Dis_update(r, r_direction)
         Rate_PF = PF.Arate
 
@@ -723,6 +825,7 @@ def pf_run():
         for u in range(NumUE):
             if eposide >= CalEposide:
                 CDF_PF[u] += Rate_PF[u]
+        report_progress("PF", eposide)
 
     for u in range(NumUE):
         CDF_PF[u] = CDF_PF[u]/(Eposide-CalEposide)
@@ -732,6 +835,7 @@ def pf_run():
 
 def MASR_run_4_2(max_row, max_col):
     # step = 0
+    env.reset_channel(SEED)
     r = env.r_init
     r_direction = env.r_direction_init
     CDF_MASR_4_2 = [0] * NumUE
@@ -740,8 +844,11 @@ def MASR_run_4_2(max_row, max_col):
     for eposide in range(Eposide):
         # 初始化状态
 
-        Loss_MASR = env.Loss_cal(r)
-        MASR.MASR_update(Loss_MASR,max_row, max_col)
+        Rates_MASR = env.In_bitrate_cal(r)
+        allocation = MASR.MASR_update(Rates_MASR, max_row, max_col)
+        allocated_rates = env.allocated_bitrate_cal(r, allocation)
+        served_rates = allocated_rates.sum(axis=0)
+        MASR.Arate = (1 - 1 / Tc) * MASR.Arate + served_rates / Tc
         r_, r_direction_ = env.Dis_update(r, r_direction)
         Rate_MASR = MASR.Arate
 
@@ -753,6 +860,7 @@ def MASR_run_4_2(max_row, max_col):
         for u in range(NumUE):
             if eposide >= CalEposide:
                 CDF_MASR_4_2[u] += Rate_MASR[u]
+        report_progress("MASR_SCMA", eposide)
 
     for u in range(NumUE):
         CDF_MASR_4_2[u] = CDF_MASR_4_2[u]/(Eposide-CalEposide)
@@ -792,18 +900,39 @@ def MASR_run_4_2(max_row, max_col):
 
 
 def run():
+    for history in (
+        reward_PF,
+        reward_MASR_4_2,
+        reward_RL,
+        reward_MARL,
+        reward_MARL_scma_4_2,
+        reward_MARL_scma_2_1,
+        reward_MARL_scma_1_0,
+        result_fair_MARL,
+        result_fair_MARL_scma_4_2,
+        result_fair_MARL_scma_2_1,
+        result_fair_MASR_4_2,
+        result_fair_PF,
+    ):
+        history.clear()
 
-
-
+    results = []
     for i in range(len(para)):
-
-
+        print(
+            f"\n=== Fairness weight {para[i]} ({i + 1}/{len(para)}) ===",
+            flush=True,
+        )
         CDF_MARL, fair_MARL= marl_run(para[i])
+        add_result(results, para[i], "MARL", CDF_MARL, fair_MARL)
         result_fair_MARL.append(fair_MARL)
         for j,MARL in enumerate(MARLs):
             MARL.model_clear()
         # rl_run()
         CDF_MARL_scma_4_2, fair_MARL_scma_4_2 = scma_run_4_2(3, 2,para[i])
+        add_result(
+            results, para[i], "MARL_SCMA_3_2",
+            CDF_MARL_scma_4_2, fair_MARL_scma_4_2,
+        )
         result_fair_MARL_scma_4_2.append(fair_MARL_scma_4_2)
 
         for j,MARL in enumerate(MARLs_scma):
@@ -811,6 +940,10 @@ def run():
 
 
         CDF_MARL_scma_2_1, fair_MARL_scma_2_1 = scma_run_2_1(2, 1,para[i])
+        add_result(
+            results, para[i], "MARL_SCMA_2_1",
+            CDF_MARL_scma_2_1, fair_MARL_scma_2_1,
+        )
         result_fair_MARL_scma_2_1.append(fair_MARL_scma_2_1)
 
         for j,MARL in enumerate(MARLs_scma):
@@ -818,38 +951,75 @@ def run():
 
         # CDF_MARL_scma_1_0 = scma_run(1, 0)
         CDF_PF , fair_PF = pf_run()
+        add_result(results, para[i], "PF", CDF_PF, fair_PF)
         result_fair_PF.append(fair_PF)
 
         CDF_MASR_4_2, fair_MASR_4_2 = MASR_run_4_2(df, dv)
+        add_result(
+            results, para[i], "MASR_SCMA_3_2",
+            CDF_MASR_4_2, fair_MASR_4_2,
+        )
         result_fair_MASR_4_2.append(fair_MASR_4_2)
 
 
-        plot_cost_1(para[i])
-        plot_cost_2(para[i])
-        # plot_cost_3(CDF_PF, CDF_MARL)
-        # plot_cost_7(CDF_PF, CDF_MASR_4_2)
-        plot_cost_3(CDF_PF,CDF_MARL , CDF_MARL_scma_4_2,CDF_MARL_scma_2_1,CDF_MASR_4_2, para[i])
-        # plot_cost_6(CDF_PF,CDF_MARL , CDF_MARL_scma_4_2,CDF_MARL_scma_2_1, para[i])
-        # plot_cost_3(CDF_PF, CDF_MARL, CDF_MARL_scma_4_2,  para[i])
-
         # env.destroy()
 
-    plot_cost_4(result_fair_MARL,result_fair_MARL_scma_4_2,result_fair_MARL_scma_2_1, result_fair_PF, result_fair_MASR_4_2)
-    plot_cost_5(result_fair_MARL,result_fair_MARL_scma_4_2,result_fair_MARL_scma_2_1)
+    return results
 
-    # plot_cost_4(result_fair_MARL,result_fair_MARL_scma_4_2)
-    # plot_cost_5(result_fair_MARL,result_fair_MARL_scma_4_2)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Run the DRL SCMA simulation.")
+    parser.add_argument("--episodes", type=int, default=2500)
+    parser.add_argument("--evaluation-episodes", type=int, default=1000)
+    parser.add_argument("--parameters", type=float, nargs="+", default=[1, 10, 100])
+    parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+    if args.episodes < 2:
+        parser.error("--episodes must be at least 2")
+    if not 1 <= args.evaluation_episodes <= args.episodes:
+        parser.error("--evaluation-episodes must be between 1 and episodes")
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    if any(value <= 0 for value in args.parameters):
+        parser.error("--parameters must contain positive values")
+    return args
+
 
 if __name__ == '__main__':
+    args = parse_args()
+    Eposide = args.episodes
+    CalEposide = Eposide - args.evaluation_episodes
+    para = args.parameters
+    print(
+        f"Starting {args.runs} runs; {Eposide} episodes per algorithm; "
+        f"evaluating the final {Eposide - CalEposide} episodes",
+        flush=True,
+    )
+    all_results = []
+    for run_index in range(args.runs):
+        RUN_INDEX = run_index + 1
+        SEED = args.seed + run_index
+        print(f"\n=== Independent run {RUN_INDEX}/{args.runs}; seed={SEED} ===", flush=True)
+        tf.keras.backend.clear_session()
+        random.seed(SEED)
+        np.random.seed(SEED)
+        tf.random.set_seed(SEED)
+        env = Maze()
+        RL = DQN(env.n_features, env.n_actions)
+        num_agents = env.NumRB
+        MARLs = [
+            MADQN(env.n_features, env.n_actions, num_agents)
+            for _ in range(num_agents)
+        ]
+        MARLs_scma = [
+            MADQN_SCMA(env.n_features, env.n_actions, num_agents)
+            for _ in range(num_agents)
+        ]
+        PF = PF_alg()
+        MASR = MASR_SCMA()
+        all_results.extend(run())
 
-    env = Maze()
-    RL = DQN(env.n_features, env.n_actions)
-    num_agents = env.NumRB
-    MARLs = [MADQN(env.n_features, env.n_actions, num_agents) for _ in range(num_agents)]
-    MARLs_scma = [MADQN_SCMA(env.n_features, env.n_actions, num_agents) for _ in range(num_agents)]
-
-    PF = PF_alg()
-    MASR = MASR_SCMA()
-    env.after(run_loop, run)
-
-    env.mainloop()
+    summaries = summarize_results(all_results)
+    save_results(all_results)
+    save_summary_results(summaries)
+    plot_summary(summaries)

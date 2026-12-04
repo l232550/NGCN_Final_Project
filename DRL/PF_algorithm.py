@@ -8,7 +8,7 @@ import videoRD
 NumUE = 6
 numRB = 4;
 B=180000;
-Power = 38;
+Power = 30;
 timeRB = 0.001;
 Tc = 10;
 
@@ -64,39 +64,19 @@ class PF_alg:
     #     self.Arate = self.Arate
 
 
-    def PF_update(self,loss):
+    def PF_update(self, rates):
+        rates = np.asarray(rates, dtype=float)
+        expected_shape = (self.N_RB, self.N_ue)
+        if rates.shape != expected_shape:
+            raise ValueError(f"Expected RB-by-user rates with shape {expected_shape}")
 
-        allocated_RB = [0]*NumUE
-        allocated_Bit = [0]*NumUE
-        total_bit_for_PF =[0]*NumUE
-        average_bitRate = [0]*NumUE
-        bitrateRB = [0] * NumUE
-        bitrate_PF = [0]*NumUE
-        average_bitrate_ref = self.Arate
+        proportional_rates = rates / np.maximum(self.Arate, 0.01)[np.newaxis, :]
+        selected_users = np.argmax(proportional_rates, axis=1)
+        served_rates = np.zeros(self.N_ue)
+        for rb_index, user_index in enumerate(selected_users):
+            served_rates[user_index] += rates[rb_index, user_index]
 
-        SNR = [0]*NumUE
-
-        maxLog = 0;
-        index = 1;
-        for m in range(self.N_ue):
-            noise = 10.0 ** (-174.0 / 10.0) * B
-            SNR[m] = 10.0 ** ((Power - loss[m]) / 10.0) / (noise * numRB)
-            bitrateRB[m] = B * math.log((1 + SNR[m]),2) /1000000
-            if(average_bitrate_ref[m] == 0):
-                average_bitrate_ref[m] = 0.01
-            tmpValue = bitrateRB[m] / average_bitrate_ref[m]
-            if (maxLog < tmpValue):
-                maxLog = tmpValue
-                index = m
-
-
-
-        for i in range(self.N_ue):
-            if i == index:
-                bitrate_PF[i] = (1 - 1 / Tc) * self.Arate[i] + (bitrateRB[i] * numRB) / Tc;
-            if i != index:
-                bitrate_PF[i] = (1 - 1 / Tc) * self.Arate[i]
-
-        self.Arate = bitrate_PF
+        self.Arate = (1 - 1 / Tc) * self.Arate + served_rates / Tc
+        return selected_users.tolist()
 
 
